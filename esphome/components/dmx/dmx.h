@@ -69,14 +69,6 @@ inline bool uart_is_driver_installed(dmx_port_t) { return false; }
 
 #endif
 
-#ifndef DMX_STATIC_SENSOR_COUNT
-static constexpr size_t DMX_STATIC_SENSOR_COUNT = 0;
-#endif
-
-#ifndef DMX_DYNAMIC_SENSOR_COUNT
-static constexpr size_t DMX_DYNAMIC_SENSOR_COUNT = 0;
-#endif
-
 namespace esphome::dmx {
 
 enum class DMXMode : uint8_t {
