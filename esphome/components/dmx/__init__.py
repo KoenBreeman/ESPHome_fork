@@ -2,21 +2,12 @@ import logging
 
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import uart
+from esphome.components import logger, uart
 from esphome.components.const import CONF_RTS_PIN
 from esphome.components.esp32 import add_idf_component
 from esphome.config_helpers import filter_source_files_from_defines
 import esphome.config_validation as cv
-from esphome.const import (
-    CONF_BAUD_RATE,
-    CONF_HARDWARE_UART,
-    CONF_ID,
-    CONF_LOGGER,
-    CONF_MODE,
-    CONF_RX_PIN,
-    CONF_TIMEOUT,
-    CONF_TX_PIN,
-)
+from esphome.const import CONF_ID, CONF_MODE, CONF_RX_PIN, CONF_TIMEOUT, CONF_TX_PIN
 import esphome.final_validate as fv
 
 CODEOWNERS = ["@KoenBreeman"]
@@ -34,9 +25,9 @@ MODE_RX = "rx"
 MODE_TX = "tx"
 
 _LOGGER_HW_UART_TO_NUM = {
-    "UART0": 0,
-    "UART1": 1,
-    "UART2": 2,
+    logger.UART0: 0,
+    logger.UART1: 1,
+    logger.UART2: 2,
 }
 
 dmx_ns = cg.esphome_ns.namespace("dmx")
@@ -80,14 +71,8 @@ CONFIG_SCHEMA = cv.Schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
-def _logger_hardware_uart_num(full_config) -> int | None:
-    logger_conf = full_config.get(CONF_LOGGER)
-    if not logger_conf:
-        return None
-    if logger_conf.get(CONF_BAUD_RATE, 115200) == 0:
-        return None
-    hw = logger_conf.get(CONF_HARDWARE_UART, "UART0")
-    return _LOGGER_HW_UART_TO_NUM.get(hw)
+def _logger_hardware_uart_num() -> int | None:
+    return _LOGGER_HW_UART_TO_NUM.get(logger.serial_hardware_uart())
 
 
 def _final_validate(config) -> None:
@@ -103,7 +88,7 @@ def _final_validate(config) -> None:
             "the transceiver (OK for M5 Unit DMX; boards with DE/RE should set rts_pin)"
         )
 
-    logger_uart = _logger_hardware_uart_num(full_config)
+    logger_uart = _logger_hardware_uart_num()
     if logger_uart is not None and uart_num == logger_uart:
         raise cv.Invalid(
             f"uart_num: {uart_num} conflicts with the logger hardware UART. "
