@@ -239,15 +239,34 @@ void DMXComponent::setup_rdm_() {
   }
 }
 
+// In short frame mode (see rx_task_()) every RX_SHORT_FRAME_RELEARN_FRAMES-th wait asks for a full frame again.
+static constexpr uint32_t RX_SHORT_FRAME_RELEARN_FRAMES = 128;
+
 void DMXComponent::rx_task_(void *arg) {
   auto *component = static_cast<DMXComponent *>(arg);
+
+  // Waiting for 513 slots never returns a frame from a sender with fewer slots: esp_dmx reports it at the next break
+  // with size 0 and DMX_ERR_NOT_ENOUGH_SLOTS, and keeps the shorter size it has learned from that frame. Waiting with
+  // that learned size (dmx_receive) returns every such frame as soon as it is complete. RDM packets complete by their
+  // own length, so RDM requests are still answered without delay. Every RX_SHORT_FRAME_RELEARN_FRAMES-th wait asks for
+  // 513 again, so a sender that later sends longer frames is not cut off; a full frame ends the short frame mode.
+  bool short_frames = false;
+  uint32_t short_frame_count = 0;
 
   while (true) {
     dmx_packet_t packet{};
 
-    const size_t received_size = dmx_receive_num(component->dmx_port_, &packet, DMX_PACKET_SIZE, portMAX_DELAY);
+    size_t received_size;
+    if (short_frames && ++short_frame_count % RX_SHORT_FRAME_RELEARN_FRAMES != 0) {
+      received_size = dmx_receive(component->dmx_port_, &packet, portMAX_DELAY);
+    } else {
+      received_size = dmx_receive_num(component->dmx_port_, &packet, DMX_PACKET_SIZE, portMAX_DELAY);
+    }
 
     if (received_size == 0) {
+      if (packet.err == DMX_ERR_NOT_ENOUGH_SLOTS) {
+        short_frames = true;
+      }
       continue;
     }
 
@@ -264,6 +283,10 @@ void DMXComponent::rx_task_(void *arg) {
     const size_t packet_size = packet.size;
     if (packet_size == 0 || packet_size > DMX_PACKET_SIZE) {
       continue;
+    }
+
+    if (packet_size == DMX_PACKET_SIZE) {
+      short_frames = false;
     }
 
     RxPacket rx_packet{};
