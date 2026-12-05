@@ -239,21 +239,42 @@ void DMXComponent::setup_rdm_() {
   }
 }
 
+// In short frame mode (see rx_task_()) every RX_SHORT_FRAME_RELEARN_FRAMES-th wait asks for a full frame again.
+static constexpr uint32_t RX_SHORT_FRAME_RELEARN_FRAMES = 128;
+
 void DMXComponent::rx_task_(void *arg) {
   auto *component = static_cast<DMXComponent *>(arg);
+
+  // Waiting for 513 slots never returns a frame from a sender with fewer slots: esp_dmx reports it at the next break
+  // with size 0 and DMX_ERR_NOT_ENOUGH_SLOTS, and keeps the shorter size it has learned from that frame. Waiting with
+  // that learned size (dmx_receive) returns every such frame as soon as it is complete. RDM packets complete by their
+  // own length, so RDM requests are still answered without delay. Every RX_SHORT_FRAME_RELEARN_FRAMES-th wait asks for
+  // 513 again, so a sender that later sends longer frames is not cut off; a full frame ends the short frame mode.
+  bool short_frames = false;
+  uint32_t short_frame_count = 0;
 
   while (true) {
     dmx_packet_t packet{};
 
-    const size_t received_size = dmx_receive_num(component->dmx_port_, &packet, DMX_PACKET_SIZE, portMAX_DELAY);
+    size_t received_size;
+    if (short_frames && ++short_frame_count % RX_SHORT_FRAME_RELEARN_FRAMES != 0) {
+      received_size = dmx_receive(component->dmx_port_, &packet, portMAX_DELAY);
+    } else {
+      received_size = dmx_receive_num(component->dmx_port_, &packet, DMX_PACKET_SIZE, portMAX_DELAY);
+    }
 
     if (received_size == 0) {
+      if (packet.err == DMX_ERR_NOT_ENOUGH_SLOTS) {
+        short_frames = true;
+      }
       continue;
     }
 
     if (packet.is_rdm) {
-      rdm_send_response(component->dmx_port_);
-      component->rdm_update_pending_.store(true, std::memory_order_release);
+      if (component->rdm_enabled_) {
+        rdm_send_response(component->dmx_port_);
+        component->rdm_update_pending_.store(true, std::memory_order_release);
+      }
       continue;
     }
 
@@ -264,6 +285,10 @@ void DMXComponent::rx_task_(void *arg) {
     const size_t packet_size = packet.size;
     if (packet_size == 0 || packet_size > DMX_PACKET_SIZE) {
       continue;
+    }
+
+    if (packet_size == DMX_PACKET_SIZE) {
+      short_frames = false;
     }
 
     RxPacket rx_packet{};
@@ -438,7 +463,9 @@ void DMXComponent::setup() {
 #ifdef ESPHOME_DMX_HAS_RDM
   if (this->mode_ == DMXMode::DMX_MODE_RX && this->rdm_enabled_) {
     this->setup_rdm_();
+  }
 
+  if (this->mode_ == DMXMode::DMX_MODE_RX) {
     // Create a queue for received DMX packets.
     this->rx_queue_ = xQueueCreate(1, sizeof(RxPacket));
     if (this->rx_queue_ == nullptr) {
@@ -448,7 +475,7 @@ void DMXComponent::setup() {
       return;
     }
 
-    // Start a dedicated task to handle DMX and RDM reception.
+    // Start a dedicated task to handle DMX (and RDM, if enabled) reception.
     if (xTaskCreate(rx_task_, "dmx_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rx_task_handle_) != pdPASS) {
       ESP_LOGE(TAG, "Failed to create DMX RX task");
       vQueueDelete(this->rx_queue_);
@@ -472,8 +499,8 @@ void DMXComponent::loop() {
   // RX mode: receive DMX.
   if (this->mode_ == DMXMode::DMX_MODE_RX) {
 #ifdef ESPHOME_DMX_HAS_RDM
-    if (this->rdm_enabled_) {
-      // RDM RX task handles the UART. Process queued DMX packets here.
+    if (this->rx_queue_ != nullptr) {
+      // The RX task handles the UART. Process queued DMX packets here.
       RxPacket rx_packet{};
 
       if (this->rx_queue_ != nullptr && xQueueReceive(this->rx_queue_, &rx_packet, 0) == pdTRUE) {
@@ -495,17 +522,19 @@ void DMXComponent::loop() {
         }
       }
 
-      // Apply RDM address changes received from the controller.
-      if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel)) {
-        this->sync_rdm_to_numbers_();
-      }
+      if (this->rdm_enabled_) {
+        // Apply RDM address changes received from the controller.
+        if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel)) {
+          this->sync_rdm_to_numbers_();
+        }
 
-      // Apply changes made through ESPHome Number entities.
-      this->sync_numbers_to_rdm_();
+        // Apply changes made through ESPHome Number entities.
+        this->sync_numbers_to_rdm_();
+      }
     } else
 #endif
     {
-      // Standard RX mode: receive DMX directly in the ESPHome loop.
+      // No RX task (esp_dmx without RDM support): receive DMX directly in the ESPHome loop.
       dmx_packet_t packet{};
 
       const size_t received_size = dmx_receive_num(this->dmx_port_, &packet, DMX_PACKET_SIZE, 1);
