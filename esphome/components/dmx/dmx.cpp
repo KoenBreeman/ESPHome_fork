@@ -342,15 +342,10 @@ void DMXComponent::sync_numbers_to_rdm_() {
 
     const uint16_t address = static_cast<uint16_t>(state);
 
-    // Record the initial Number state without treating it as a user change.
+    // The initial Number state is written to RDM once; after that only actual Number state changes are propagated.
     if (!channel.number_state_initialized) {
-      channel.last_number_address = address;
       channel.number_state_initialized = true;
-      continue;
-    }
-
-    // Only propagate actual Number state changes to RDM.
-    if (channel.last_number_address == address) {
+    } else if (channel.last_number_address == address) {
       continue;
     }
 
