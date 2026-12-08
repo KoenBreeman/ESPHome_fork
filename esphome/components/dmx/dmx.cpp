@@ -24,6 +24,8 @@ ESPHOME_LOG_TAG(TAG, "dmx");
 #ifdef ESPHOME_DMX_HAS_RDM
 // Manufacturer-specific PID range for RX sensor channels.
 static constexpr rdm_pid_t RDM_CHANNEL_PID_BASE = 0x8001;
+static constexpr uint32_t RDM_SUB_DEVICE_PARAMETER_CAPACITY = 8;
+static constexpr uint32_t RDM_ROOT_DEVICE_PARAMETER_CAPACITY = 32;
 static constexpr size_t RDM_MAX_CHANNELS = 104;
 static constexpr uint8_t RDM_REGISTRATION_PARAMETER_ADDED = 1U << 0;
 static constexpr uint8_t RDM_REGISTRATION_DEFINITION_REGISTERED = 1U << 1;
@@ -209,6 +211,7 @@ void DMXComponent::register_rdm_channels_() {
 
   for (size_t i = 0; i < count; i++) {
     auto &channel = this->rdm_channels_[i];
+    channel.sub_device = static_cast<uint16_t>(i + 1);
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_DEFINITION_REGISTERED) != 0) {
       continue;
     }
@@ -239,7 +242,7 @@ void DMXComponent::register_rdm_channels_() {
                                                                                         : LOG_STR_LITERAL("fixed");
 
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADDED) == 0) {
-      if (!dmx_parameter_add(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, parameter_type, &channel.dmx_address,
+      if (!dmx_parameter_add(this->dmx_port_, channel.sub_device, pid, parameter_type, &channel.dmx_address,
                              sizeof(channel.dmx_address))) {
         if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADD_ERROR_LOGGED) == 0) {
           ESP_LOGW(TAG, "RDM: failed to add %s channel %u (PID 0x%04X)", channel_type, static_cast<unsigned>(i + 1),
@@ -258,7 +261,7 @@ void DMXComponent::register_rdm_channels_() {
       channel.rdm_registration_flags &= ~RDM_REGISTRATION_PARAMETER_ADD_ERROR_LOGGED;
     }
 
-    if (!rdm_definition_set(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, &this->rdm_definitions_[i])) {
+    if (!rdm_definition_set(this->dmx_port_, channel.sub_device, pid, &this->rdm_definitions_[i])) {
       if ((channel.rdm_registration_flags & RDM_REGISTRATION_DEFINITION_SET_ERROR_LOGGED) == 0) {
         ESP_LOGW(TAG, "RDM: failed to define %s channel %u (PID 0x%04X)", channel_type, static_cast<unsigned>(i + 1),
                  static_cast<unsigned>(pid));
@@ -393,7 +396,7 @@ void DMXComponent::sync_rdm_to_numbers_() {
       this->rdm_update_pending_.store(true, std::memory_order_release);
       return;
     }
-    const size_t copied = dmx_parameter_copy(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, &address, sizeof(address));
+    const size_t copied = dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &address, sizeof(address));
     xSemaphoreGive(this->rdm_mutex_);
     if (copied != sizeof(address)) {
       continue;
@@ -448,7 +451,7 @@ void DMXComponent::sync_numbers_to_rdm_() {
       return;
     }
     uint16_t rdm_address = 0;
-    if (dmx_parameter_copy(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, &rdm_address, sizeof(rdm_address)) !=
+    if (dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &rdm_address, sizeof(rdm_address)) !=
         sizeof(rdm_address)) {
       xSemaphoreGive(this->rdm_mutex_);
       continue;
@@ -491,7 +494,7 @@ void DMXComponent::sync_numbers_to_rdm_() {
 
     // Only commit Number state after the RDM value matches or its write succeeds.
     if (rdm_address != address &&
-        dmx_parameter_set(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, &address, sizeof(address)) != sizeof(address)) {
+        dmx_parameter_set(this->dmx_port_, channel.sub_device, pid, &address, sizeof(address)) != sizeof(address)) {
       xSemaphoreGive(this->rdm_mutex_);
       continue;
     }
@@ -535,11 +538,9 @@ void DMXComponent::setup() {
 
 #ifdef ESPHOME_DMX_HAS_RDM
   if (this->mode_ == DMXMode::DMX_MODE_RX && this->rdm_enabled_) {
-    const size_t rdm_count =
-        this->rdm_channels_.size() > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : this->rdm_channels_.size();
-    config.root_device_parameter_count = static_cast<uint32_t>(32 + rdm_count);
-
+    config.root_device_parameter_count = RDM_ROOT_DEVICE_PARAMETER_CAPACITY;
     config.product_category = RDM_PRODUCT_CATEGORY_DATA;
+    config.sub_device_parameter_count = RDM_SUB_DEVICE_PARAMETER_CAPACITY;
   }
 #endif
 
