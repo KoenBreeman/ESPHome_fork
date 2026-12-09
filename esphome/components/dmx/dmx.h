@@ -79,7 +79,7 @@ struct RdmChannel {
   RdmChannelType type{RdmChannelType::RDM_CHANNEL_TYPE_FIXED};
   uint16_t dmx_address{1};
   uint16_t sub_device{0};
-  uint8_t rdm_registration_flags{0};
+  uint16_t rdm_registration_flags{0};
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   number::Number *number_entity{nullptr};
   uint16_t last_number_address{0};
