@@ -181,5 +181,5 @@ async def to_code(config):
     add_idf_component(
         name="esp_dmx",
         repo="https://github.com/KoenBreeman/esp_dmx.git",
-        ref="f8aa2681",
+        ref="0e4b7c0c66b0c77891a0dd402e8da2d280888e35",
     )
