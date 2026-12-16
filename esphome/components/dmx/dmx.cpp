@@ -203,24 +203,21 @@ static size_t dmx_dynamic_channel_set_handler(dmx_port_t dmx_num, const rdm_para
   }
 
   if (header->sub_device == RDM_SUB_DEVICE_ALL) {
-    bool found = false;
-    for (rdm_sub_device_t sub_device = 1; sub_device < RDM_SUB_DEVICE_MAX; sub_device++) {
-      if (!dmx_parameter_exists(dmx_num, sub_device, header->pid)) {
-        continue;
-      }
-      found = true;
-      if (dmx_parameter_size(dmx_num, sub_device, header->pid) != sizeof(address)) {
-        return rdm_write_nack_reason(dmx_num, header, RDM_NR_HARDWARE_FAULT);
-      }
-    }
-    if (!found) {
+    // Each channel PID is registered on exactly one sub-device: PID
+    // RDM_CHANNEL_PID_BASE + i belongs to sub-device i + 1 (see
+    // register_rdm_channels_()). Address that sub-device directly. Probing
+    // all 512 sub-device numbers takes longer than the 2 ms a responder has
+    // to answer, so the response comes too late for the controller.
+    if (!is_channel_pid(header->pid)) {
       return rdm_write_nack_reason(dmx_num, header, RDM_NR_UNKNOWN_PID);
     }
-    for (rdm_sub_device_t sub_device = 1; sub_device < RDM_SUB_DEVICE_MAX; sub_device++) {
-      if (dmx_parameter_exists(dmx_num, sub_device, header->pid) &&
-          dmx_parameter_set(dmx_num, sub_device, header->pid, &address, sizeof(address)) != sizeof(address)) {
-        return rdm_write_nack_reason(dmx_num, header, RDM_NR_HARDWARE_FAULT);
-      }
+    const rdm_sub_device_t owner = static_cast<rdm_sub_device_t>(header->pid - RDM_CHANNEL_PID_BASE + 1);
+    if (!dmx_parameter_exists(dmx_num, owner, header->pid)) {
+      return rdm_write_nack_reason(dmx_num, header, RDM_NR_UNKNOWN_PID);
+    }
+    if (dmx_parameter_size(dmx_num, owner, header->pid) != sizeof(address) ||
+        dmx_parameter_set(dmx_num, owner, header->pid, &address, sizeof(address)) != sizeof(address)) {
+      return rdm_write_nack_reason(dmx_num, header, RDM_NR_HARDWARE_FAULT);
     }
   } else {
     if (!dmx_parameter_exists(dmx_num, header->sub_device, header->pid)) {
