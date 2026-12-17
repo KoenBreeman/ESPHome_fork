@@ -187,7 +187,7 @@ static size_t dmx_dynamic_channel_set_handler(dmx_port_t dmx_num, const rdm_para
   }
 
   uint16_t address = 0;
-  const size_t read_size = rdm_read_pd(dmx_num, lease, "w", &address, header->pdl);
+  const size_t read_size = rdm_read_pd_with_lease(dmx_num, lease, "w", &address, header->pdl);
 
   if (read_size != sizeof(address)) {
     return rdm_write_nack_reason(dmx_num, header, RDM_NR_FORMAT_ERROR);
@@ -469,92 +469,103 @@ void DMXComponent::register_rdm_channels_() {
     ESP_LOGI(TAG, "RDM: channel %u registered, PID 0x%04X, DMX address %u, type %s", static_cast<unsigned>(i + 1),
              static_cast<unsigned>(pid), channel.dmx_address, channel_type);
   }
+
+  // Successful registration is permanent for the lifetime of this component.
+  // Do not acquire the RDM mutex every loop merely to inspect completed entries.
+  this->rdm_registration_complete_ = true;
+  for (size_t i = 0; i < count; i++) {
+    if ((this->rdm_channels_[i].rdm_registration_flags & RDM_REGISTRATION_DEFINITION_REGISTERED) == 0) {
+      this->rdm_registration_complete_ = false;
+      break;
+    }
+  }
 }
 
 #endif  // ESPHOME_DMX_HAS_RDM
 
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-void DMXComponent::mark_rx_frame_received_() {
-#if CONFIG_FREERTOS_HZ == 1000
-  this->rx_last_frame_ms_.store(static_cast<uint32_t>(xTaskGetTickCount()), std::memory_order_release);
-#else
-  this->rx_last_frame_ms_.store(millis(), std::memory_order_release);
-#endif
-  this->rx_frame_pending_.store(true, std::memory_order_release);
+// Only a notification: do not access the component or driver from the ISR.
+void IRAM_ATTR DMXComponent::rx_ready_isr_(dmx_port_t port, void *context, BaseType_t *task_awoken) {
+  (void) port;
+  (void) context;
+  App.wake_loop_isrsafe(task_awoken);
 }
 
-void DMXComponent::rx_task(void *arg) {
-  auto *component = static_cast<DMXComponent *>(arg);
-  bool receive_error_logged = false;
-  bool packet_error_logged = false;
+void DMXComponent::register_rx_callback_() {
+  if (!this->rx_callback_registered_) {
+    // Registration may fail if the UART ISR is active. Retry on the next
+    // normal loop iteration, never spin. The loop drains queued frames even
+    // before registration succeeds; no initial READY frame is stranded.
+    this->rx_callback_registered_ = dmx_set_rx_ready_callback(this->dmx_port_, rx_ready_isr_, nullptr);
+    if (this->rx_callback_registered_)
+      App.wake_loop_threadsafe();
+  }
+}
 
-  while (true) {
-    dmx_rx_lease_t lease{};
-    if (!dmx_receive_pool_next(component->dmx_port_, &lease, portMAX_DELAY)) {
-      if (!receive_error_logged) {
-        ESP_LOGW(TAG, "Failed to receive a DMX frame from the RX pool");
-        receive_error_logged = true;
+bool DMXComponent::drain_rx_(std::bitset<513> &updated_channels) {
+  // More than the three pool slots allows a concurrent refill, but bounds
+  // work before other ESPHome components get their turn.
+  static constexpr unsigned RX_DRAIN_BUDGET = 4;
+  size_t updated_size = 0;
+  bool new_frame = false;
+  unsigned drained = 0;
+  for (; drained < RX_DRAIN_BUDGET; ++drained) {
+    dmx_packet_t packet{};
+    const size_t size = dmx_receive_dmx(this->dmx_port_, &packet, DMX_PACKET_SIZE, 0);
+    if (size == 0)
+      break;
+    if (packet.err != DMX_OK) {
+      if (!this->rx_packet_error_logged_) {
+        ESP_LOGW(TAG, "DMX error: %d", static_cast<int>(packet.err));
+        this->rx_packet_error_logged_ = true;
       }
+      continue;
+    }
+    this->rx_packet_error_logged_ = false;
+    if (packet.sc != 0 || size > DMX_PACKET_SIZE || packet.size != static_cast<int>(size))
+      continue;
+
+    // dmx_receive_dmx releases the pool slot and makes a private snapshot.
+    // Only this loop consumes DMX; RDM cannot replace the DMX snapshot.
+    // Read exactly this frame's bytes, preserving unreceived trailing slots.
+    if (dmx_read(this->dmx_port_, this->rx_data_, size) != size) {
+      ESP_LOGW(TAG, "Incomplete DMX snapshot read");
+      continue;
+    }
+    new_frame = true;
+    this->last_rx_ms_ = millis();
+    this->rx_timeout_triggered_ = false;
+    updated_size = std::max(updated_size, size);
+  }
+  // A short frame following a longer one must not clear the longer frame's
+  // trailing slots. Each slot is published at most once per loop batch.
+  for (size_t channel = 1; channel < updated_size; ++channel)
+    updated_channels.set(channel);
+  this->received_channels_ |= updated_channels;
+
+  if (drained == RX_DRAIN_BUDGET)
+    App.wake_loop_threadsafe();
+  return new_frame;
+}
+
+#ifdef ESPHOME_DMX_HAS_RDM
+void DMXComponent::rdm_task_(void *arg) {
+  auto *component = static_cast<DMXComponent *>(arg);
+  while (true) {
+    // Request ownership and the private RDM snapshot belong to this task.
+    if (!rdm_receive_request(component->dmx_port_, portMAX_DELAY)) {
+      // Exceptional failure/disabled driver only; normal reception blocks.
       vTaskDelay(1);
       continue;
     }
-
-    if (receive_error_logged) {
-      ESP_LOGI(TAG, "DMX reception recovered");
-      receive_error_logged = false;
-    }
-
-    if (lease.kind == DMX_RX_FRAME_KIND_RDM) {
-#ifdef ESPHOME_DMX_HAS_RDM
-      if (component->rdm_enabled_) {
-        if (xSemaphoreTake(component->rdm_mutex_, portMAX_DELAY) == pdTRUE) {
-          rdm_send_response_with_lease(component->dmx_port_, &lease);
-          component->rdm_update_pending_.store(true, std::memory_order_release);
-          xSemaphoreGive(component->rdm_mutex_);
-          App.wake_loop_threadsafe();
-        } else {
-          ESP_LOGE(TAG, "Failed to lock RDM mutex");
-        }
-      }
-#endif
-    } else if (lease.metadata.error != DMX_OK) {
-      if (!packet_error_logged) {
-        ESP_LOGW(TAG, "DMX error: %d", static_cast<int>(lease.metadata.error));
-        packet_error_logged = true;
-      }
-    } else {
-      packet_error_logged = false;
-      if (lease.kind == DMX_RX_FRAME_KIND_DMX && lease.metadata.start_code == 0x00) {
-        const size_t packet_size = lease.metadata.size;
-        if (packet_size == 0 || packet_size > DMX_PACKET_SIZE) {
-          ESP_LOGW(TAG, "Ignoring invalid DMX packet size (%u bytes)", static_cast<unsigned>(packet_size));
-        } else {
-          component->mark_rx_frame_received_();
-          if (xSemaphoreTake(component->rx_cache_mutex_, portMAX_DELAY) == pdTRUE) {
-            for (size_t channel = 1; channel < packet_size; channel++) {
-              component->rx_cache_data_[channel] = lease.data[channel];
-              component->rx_pending_channels_.set(channel);
-            }
-            xSemaphoreGive(component->rx_cache_mutex_);
-          } else {
-            ESP_LOGE(TAG, "Failed to lock RX cache mutex");
-          }
-          App.wake_loop_threadsafe();
-        }
-      }
-    }
-
-    bool release_error_logged = false;
-    while (!dmx_pool_release_lease(component->dmx_port_, &lease)) {
-      if (!release_error_logged) {
-        ESP_LOGE(TAG, "Failed to release DMX RX lease");
-        release_error_logged = true;
-      }
-      vTaskDelay(1);
+    if (xSemaphoreTake(component->rdm_mutex_, portMAX_DELAY) == pdTRUE) {
+      rdm_send_response(component->dmx_port_);
+      component->rdm_update_pending_.store(true, std::memory_order_release);
+      xSemaphoreGive(component->rdm_mutex_);
+      App.wake_loop_threadsafe();
     }
   }
 }
-#endif  // ESPHOME_DMX_HAS_RX_TASK
+#endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
 
@@ -588,6 +599,7 @@ void DMXComponent::sync_rdm_to_numbers_() {
     const size_t copied = dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &address, sizeof(address));
     xSemaphoreGive(this->rdm_mutex_);
     if (copied != sizeof(address)) {
+      this->rdm_update_pending_.store(true, std::memory_order_release);
       continue;
     }
 
@@ -635,6 +647,15 @@ void DMXComponent::sync_numbers_to_rdm_() {
     const bool number_state_valid = channel.number_entity->has_state() && std::isfinite(state) && state >= range.min &&
                                     state <= range.max && std::floor(state) == state;
     uint16_t address = number_state_valid ? static_cast<uint16_t>(state) : 0;
+
+    // The responder task signals rdm_update_pending_ for every handled request.
+    // Unchanged Number states need no driver read or mutex acquisition. Always
+    // process an outstanding RDM confirmation, including its timeout/rollback.
+    if (!channel.rdm_confirmation_pending &&
+        (!number_state_valid || (channel.number_state_initialized && channel.last_number_address == address &&
+                                 channel.dmx_address == address))) {
+      continue;
+    }
 
     if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE) {
       return;
@@ -724,9 +745,12 @@ void DMXComponent::setup() {
 #endif
 
   dmx_config_t config = DMX_CONFIG_DEFAULT;
+  // Apply the YAML RDM choice before the driver enables UART interrupts.
+  config.rx_dmx_only = true;
 
 #ifdef ESPHOME_DMX_HAS_RDM
   if (this->mode_ == DMXMode::DMX_MODE_RX && this->rdm_enabled_) {
+    config.rx_dmx_only = false;
     config.root_device_parameter_count = RDM_ROOT_DEVICE_PARAMETER_CAPACITY;
     config.product_category = RDM_PRODUCT_CATEGORY_DATA;
     config.sub_device_parameter_count = RDM_SUB_DEVICE_PARAMETER_CAPACITY;
@@ -750,58 +774,44 @@ void DMXComponent::setup() {
            this->rts_pin_);
 
   if (this->mode_ == DMXMode::DMX_MODE_RX) {
-    this->last_rx_ms_ = App.get_loop_component_start_time();
+    this->last_rx_ms_ = millis();
     this->rx_timeout_triggered_ = false;
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-    this->rx_last_frame_ms_.store(this->last_rx_ms_, std::memory_order_relaxed);
-#endif
-  }
-
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-  if (this->mode_ == DMXMode::DMX_MODE_RX) {
-    // Create a mutex to protect the received DMX cache.
-    this->rx_cache_mutex_ = xSemaphoreCreateMutex();
-    if (this->rx_cache_mutex_ == nullptr) {
-      ESP_LOGE(TAG, "Failed to create RX cache mutex");
-      dmx_driver_delete(this->dmx_port_);
-      this->mark_failed();
-      return;
-    }
 
 #ifdef ESPHOME_DMX_HAS_RDM
     if (this->rdm_enabled_) {
-      // Create a mutex to protect RDM parameter synchronization.
       this->rdm_mutex_ = xSemaphoreCreateMutex();
       if (this->rdm_mutex_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create RDM mutex");
-        vSemaphoreDelete(this->rx_cache_mutex_);
-        this->rx_cache_mutex_ = nullptr;
         dmx_driver_delete(this->dmx_port_);
         this->mark_failed();
         return;
       }
-
       this->setup_rdm_();
-    }
-#endif
-
-    // The RX task owns the UART receive path whether or not RDM is enabled.
-    if (xTaskCreate(rx_task, "dmx_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rx_task_handle_) != pdPASS) {
-      ESP_LOGE(TAG, "Failed to create DMX RX task");
-      vSemaphoreDelete(this->rx_cache_mutex_);
-      this->rx_cache_mutex_ = nullptr;
-#ifdef ESPHOME_DMX_HAS_RDM
-      if (this->rdm_mutex_ != nullptr) {
+      if (xTaskCreate(rdm_task_, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create RDM responder task");
         vSemaphoreDelete(this->rdm_mutex_);
         this->rdm_mutex_ = nullptr;
+        dmx_driver_delete(this->dmx_port_);
+        this->mark_failed();
+        return;
       }
-#endif
-      dmx_driver_delete(this->dmx_port_);
-      this->mark_failed();
-      return;
     }
-  }
 #endif
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+    for (auto &ds : this->dynamic_sensors_) {
+      if (ds.channel_number != nullptr) {
+        ds.channel_number->add_on_state_callback([this](float) {
+          this->rx_selection_pending_.store(true, std::memory_order_release);
+          App.wake_loop_threadsafe();
+        });
+      }
+    }
+#endif
+    // No failure-prone resource allocation follows callback registration.
+    // An in-flight ISR can delay registration, but cannot lose queued data.
+    this->register_rx_callback_();
+    App.wake_loop_threadsafe();
+  }
 
   // Automatically enable DMX transmission in TX mode.
   if (this->mode_ == DMXMode::DMX_MODE_TX) {
@@ -819,48 +829,18 @@ void DMXComponent::loop() {
 
   // RX mode: receive DMX.
   if (this->mode_ == DMXMode::DMX_MODE_RX) {
-    bool new_frame = false;
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-    // The RX task handles the UART. Process accumulated DMX updates here.
+    this->register_rx_callback_();
     std::bitset<513> updated_channels;
-
-    if (xSemaphoreTake(this->rx_cache_mutex_, 0) == pdTRUE) {
-      updated_channels = this->rx_pending_channels_;
-
-      for (size_t channel = 1; channel < DMX_PACKET_SIZE; channel++) {
-        if (updated_channels.test(channel)) {
-          this->rx_data_[channel] = this->rx_cache_data_[channel];
-          this->received_channels_.set(channel);
-        }
-      }
-
-      this->rx_pending_channels_.reset();
-      xSemaphoreGive(this->rx_cache_mutex_);
-    }
-
-    // Reset the timeout for every valid DMX frame, including frames without slots.
-    const bool frame_received = this->rx_frame_pending_.exchange(false, std::memory_order_acq_rel);
-    const uint32_t latest_rx_ms = this->rx_last_frame_ms_.load(std::memory_order_acquire);
-    new_frame = frame_received || latest_rx_ms != this->last_rx_ms_;
-    if (new_frame) {
-      this->last_rx_ms_ = latest_rx_ms;
-      this->rx_timeout_triggered_ = false;
-    }
-
-    if (frame_received || updated_channels.any()) {
-#ifdef USE_SENSOR
-      this->publish_inputs_(updated_channels);
-#endif
-    }
+    bool new_frame = this->drain_rx_(updated_channels);
 
 #ifdef ESPHOME_DMX_HAS_RDM
     if (this->rdm_enabled_) {
-      if (xSemaphoreTake(this->rdm_mutex_, 0) == pdTRUE) {
+      if (!this->rdm_registration_complete_ && xSemaphoreTake(this->rdm_mutex_, 0) == pdTRUE) {
         this->register_rdm_channels_();
         xSemaphoreGive(this->rdm_mutex_);
       }
 
-      // Apply RDM address changes received from the controller.
+      // Apply RDM address changes received from the controller before publishing sensors.
       if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel)) {
         this->sync_rdm_to_numbers_();
       }
@@ -869,25 +849,31 @@ void DMXComponent::loop() {
       this->sync_numbers_to_rdm_();
     }
 #endif
-#endif
 
-    // Unsigned subtraction keeps elapsed-time checks valid across millis() wraparound.
+    // A frame may have arrived after the first drain, during RDM synchronization.
+    // Only at a timeout boundary, do one additional bounded, zero-wait drain.
+    // The second bounded drain narrows the race window; a later arrival is
+    // handled by the next ISR-triggered loop. No additional polling task.
     if (this->timeout_ms_ > 0 && !this->rx_timeout_triggered_ && !new_frame &&
-        now - this->last_rx_ms_ >= this->timeout_ms_) {
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-      const uint32_t newest_rx_ms = this->rx_last_frame_ms_.load(std::memory_order_acquire);
-      if (newest_rx_ms != this->last_rx_ms_ || this->rx_frame_pending_.load(std::memory_order_acquire)) {
-        this->last_rx_ms_ = newest_rx_ms;
-        this->rx_timeout_triggered_ = false;
-      } else {
+        millis() - this->last_rx_ms_ >= this->timeout_ms_) {
+      new_frame = this->drain_rx_(updated_channels);
+      if (!new_frame) {
         this->publish_timeout_();
         this->rx_timeout_triggered_ = true;
       }
-#else
-      this->publish_timeout_();
-      this->rx_timeout_triggered_ = true;
-#endif
     }
+
+#ifdef USE_SENSOR
+    bool publish = new_frame;
+#ifdef USE_NUMBER
+    const bool selection_changed = this->rx_selection_pending_.exchange(false, std::memory_order_acq_rel);
+    // Re-evaluate the selected channel from the existing snapshot, without
+    // republishing static channels or clearing a DMX-loss indication.
+    publish |= selection_changed && !this->rx_timeout_triggered_ && this->received_channels_.any();
+#endif
+    if (publish)
+      this->publish_inputs_(updated_channels);
+#endif
 
     return;
   }
