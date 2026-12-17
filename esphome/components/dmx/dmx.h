@@ -30,7 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#define ESPHOME_DMX_HAS_RX_TASK
+// FreeRTOS is used only for RDM response processing and the ISR wake signature.
 #endif
 
 #if __has_include(<rdm/responder.h>)
@@ -182,9 +182,12 @@ class DMXComponent : public Component {
   void sync_numbers_to_rdm_();
 #endif
 
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-  void mark_rx_frame_received_();
-  static void rx_task(void *arg);
+  static void rx_ready_isr_(dmx_port_t port, void *context, BaseType_t *task_awoken);
+  void register_rx_callback_();
+  bool drain_rx_(std::bitset<513> &updated_channels);
+
+#ifdef ESPHOME_DMX_HAS_RDM
+  static void rdm_task_(void *arg);
 #endif
 
   void publish_timeout_();
@@ -223,15 +226,11 @@ class DMXComponent : public Component {
 
   bool rdm_enabled_{true};
 
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-  TaskHandle_t rx_task_handle_{nullptr};
-
-  // The RX task writes new slot values; the loop processes them later.
-  SemaphoreHandle_t rx_cache_mutex_{nullptr};
-  uint8_t rx_cache_data_[DMX_PACKET_SIZE]{};
-  std::bitset<513> rx_pending_channels_{};
-  std::atomic<uint32_t> rx_last_frame_ms_{0};
-  std::atomic_bool rx_frame_pending_{false};
+  bool rx_callback_registered_{false};
+  bool rx_packet_error_logged_{false};
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+  // Number state changes request a loop pass even without a new DMX frame.
+  std::atomic_bool rx_selection_pending_{false};
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
@@ -243,7 +242,9 @@ class DMXComponent : public Component {
   [[no_unique_address]] SlotList<rdm_parameter_definition_t, DMX_STATIC_SENSOR_COUNT + DMX_DYNAMIC_SENSOR_COUNT>
       rdm_definitions_{};
 
+  bool rdm_registration_complete_{false};
   SemaphoreHandle_t rdm_mutex_{nullptr};
+  TaskHandle_t rdm_task_handle_{nullptr};
 
   std::atomic_bool rdm_update_pending_{false};
 #endif

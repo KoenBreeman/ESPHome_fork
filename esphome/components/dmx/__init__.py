@@ -181,5 +181,6 @@ async def to_code(config):
     add_idf_component(
         name="esp_dmx",
         repo="https://github.com/KoenBreeman/esp_dmx.git",
-        ref="e4232375003d8d08ed4211a50b2379b50cec6018",
+        # Test candidate; release tag only after review and hardware validation.
+        ref="9d942587d342f1ab91ca9b5f462e1817d2d010fb",
     )
