@@ -33,8 +33,26 @@ baseline = {
     "output.py": "b93d8709915f49dd0864a0e3a9999aaa0564f089",
     "sensor.py": "a86aecc93c3dbac48ce30974171a19a00aade49e",
 }
+# Always reproduce the original experiment, even when the integration branch advances.
+repo = here.parents[1]
+baseline_commit = "fd9cb1e60764a35884f4ae230545e7020076152e"
+if subprocess.run(
+    ["git", "cat-file", "-e", f"{baseline_commit}^{{commit}}"],
+    cwd=repo,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    check=False,
+).returncode:
+    subprocess.run(
+        ["git", "fetch", "--no-tags", "--depth=1", "origin", baseline_commit],
+        cwd=repo,
+        check=True,
+    )
 for name, blob in baseline.items():
-    data = (here.parents[1] / "esphome/components/dmx" / name).read_bytes()
+    data = subprocess.check_output(
+        ["git", "show", f"{baseline_commit}:esphome/components/dmx/{name}"],
+        cwd=repo,
+    )
     if name == "dmx.cpp":
         # Reconstruct the frozen pre-rebase experiment in the temporary copy.
         before = b"        this->rx_timeout_triggered_ = true;\n        this->publish_timeout_();"
@@ -116,16 +134,21 @@ for action in ("config", "compile"):
     if proc.returncode:
         print((result / f"{action}.log").read_text(errors="replace")[-8000:])
         sys.exit(proc.returncode)
-files = sorted(result.rglob("firmware.bin"))
-if not files:
-    raise RuntimeError("No firmware.bin found")
+build = result / ".esphome/build/dmx-ab-test/build"
 export = result / "firmware"
 export.mkdir()
-for i, path in enumerate(files):
-    shutil.copy2(path, export / f"{i}-firmware.bin")
-    for suffix in (".elf", ".map"):
-        for extra in path.parent.glob(f"*{suffix}"):
-            shutil.copy2(extra, export / f"{i}-{extra.name}")
+names = (
+    "dmx-ab-test.bin",
+    "firmware.factory.bin",
+    "firmware.ota.bin",
+    "firmware.elf",
+    "dmx-ab-test.map",
+)
+for name in names:
+    path = build / name
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(f"Missing build output: {name}")
+    shutil.copy2(path, export / name)
 (result / "SHA256SUMS.txt").write_text(
     "\n".join(f"{digest(f)}  {f.name}" for f in sorted(export.iterdir())) + "\n",
     encoding="utf-8",

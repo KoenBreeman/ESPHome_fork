@@ -182,5 +182,5 @@ async def to_code(config):
         name="esp_dmx",
         repo="https://github.com/KoenBreeman/esp_dmx.git",
         # Test candidate; release tag only after review and hardware validation.
-        ref="64c9c0965e6bfce83f8f5c7268d4f441f3965ca8",
+        ref="77360720a81f8e2d25afcf52382a096550f21a23",
     )
