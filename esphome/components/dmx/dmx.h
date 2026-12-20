@@ -176,18 +176,18 @@ class DMXComponent : public Component {
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
-  void setup_rdm_();
+  bool setup_rdm_();
   void register_rdm_channels_();
   void sync_rdm_to_numbers_();
   void sync_numbers_to_rdm_();
 #endif
 
-  static void rx_ready_isr_(dmx_port_t port, void *context, BaseType_t *task_awoken);
+  static void rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken);
   void register_rx_callback_();
   bool drain_rx_(std::bitset<513> &updated_channels);
 
 #ifdef ESPHOME_DMX_HAS_RDM
-  static void rdm_task_(void *arg);
+  static void rdm_task(void *arg);
 #endif
 
   void publish_timeout_();
@@ -242,6 +242,7 @@ class DMXComponent : public Component {
   [[no_unique_address]] SlotList<rdm_parameter_definition_t, DMX_STATIC_SENSOR_COUNT + DMX_DYNAMIC_SENSOR_COUNT>
       rdm_definitions_{};
 
+  const rdm_parameter_definition_t *rdm_supported_parameters_definition_{nullptr};
   bool rdm_registration_complete_{false};
   SemaphoreHandle_t rdm_mutex_{nullptr};
   TaskHandle_t rdm_task_handle_{nullptr};

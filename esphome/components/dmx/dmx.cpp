@@ -31,9 +31,8 @@ static constexpr size_t RDM_MAX_CHANNELS = 104;
 // SUPPORTED_PARAMETERS, and PARAMETER_DESCRIPTION. The component installs no
 // personalities, so DMX_START_ADDRESS and personality parameters are not added.
 static constexpr uint32_t RDM_BASE_ROOT_PARAMETER_COUNT = 11;
-static constexpr uint32_t RDM_ROOT_DEVICE_PARAMETER_CAPACITY =
-    RDM_BASE_ROOT_PARAMETER_COUNT + RDM_MAX_CHANNELS;
-static constexpr uint32_t RDM_SUB_DEVICE_PARAMETER_CAPACITY = 8;
+// Each channel needs its PID and SUPPORTED_PARAMETERS; reserve two spare slots.
+static constexpr uint32_t RDM_SUB_DEVICE_PARAMETER_CAPACITY = 4;
 static constexpr uint16_t RDM_REGISTRATION_PARAMETER_ADDED = 1U << 0;
 static constexpr uint16_t RDM_REGISTRATION_DEFINITION_REGISTERED = 1U << 1;
 static constexpr uint16_t RDM_REGISTRATION_PARAMETER_ADD_ERROR_LOGGED = 1U << 2;
@@ -82,72 +81,6 @@ static bool get_number_address_range(const number::Number *number_entity, RdmAdd
 static bool is_channel_pid(rdm_pid_t pid) {
   return pid >= RDM_CHANNEL_PID_BASE && pid < RDM_CHANNEL_PID_BASE + RDM_MAX_CHANNELS;
 }
-
-static bool is_minimum_supported_pid(rdm_pid_t pid) {
-  switch (pid) {
-    case RDM_PID_DISC_UNIQUE_BRANCH:
-    case RDM_PID_DISC_MUTE:
-    case RDM_PID_DISC_UN_MUTE:
-    case RDM_PID_SUPPORTED_PARAMETERS:
-    case RDM_PID_PARAMETER_DESCRIPTION:
-    case RDM_PID_DEVICE_INFO:
-    case RDM_PID_SOFTWARE_VERSION_LABEL:
-    case RDM_PID_DMX_START_ADDRESS:
-    case RDM_PID_IDENTIFY_DEVICE:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// esp_dmx's default handler enumerates the addressed device's parameter slots.
-// Channel PIDs are root prototypes for dispatch and PARAMETER_DESCRIPTION, so
-// expose the root's original list and the common channel-PID list separately.
-static size_t dmx_supported_parameters_get_handler(dmx_port_t dmx_num,
-                                                   const rdm_parameter_definition_t *definition,
-                                                   const rdm_header_t *header, const dmx_rx_lease_t *lease) {
-  (void) lease;
-  if (definition == nullptr || header == nullptr) {
-    return 0;
-  }
-  if (header->sub_device == RDM_SUB_DEVICE_ALL) {
-    return rdm_write_nack_reason(dmx_num, header, RDM_NR_SUB_DEVICE_OUT_OF_RANGE);
-  }
-
-  std::array<uint16_t, RDM_ROOT_DEVICE_PARAMETER_CAPACITY> pids{};
-  size_t pid_count = 0;
-  for (uint32_t index = 0; index < RDM_ROOT_DEVICE_PARAMETER_CAPACITY; index++) {
-    const rdm_pid_t pid = dmx_parameter_at(dmx_num, RDM_SUB_DEVICE_ROOT, index);
-    if (pid == 0) {
-      break;
-    }
-
-    const bool include = header->sub_device == RDM_SUB_DEVICE_ROOT
-                             ? !is_channel_pid(pid) && !is_minimum_supported_pid(pid)
-                             : is_channel_pid(pid);
-    if (include) {
-      pids[pid_count++] = pid;
-    }
-  }
-
-  return rdm_write_ack(dmx_num, header, definition->get.response.format, pids.data(), pid_count * sizeof(uint16_t));
-}
-
-static constexpr rdm_parameter_definition_t RDM_SUPPORTED_PARAMETERS_DEFINITION = {
-    .pid_cc = RDM_CC_GET,
-    .ds = RDM_DS_UNSIGNED_WORD,
-    .get = {.request = {.format = nullptr},
-            .response = {.format = "w"},
-            .handler = dmx_supported_parameters_get_handler},
-    .set = {.request = {.format = nullptr}, .response = {.format = nullptr}, .handler = nullptr},
-    .pdl_size = 0,
-    .max_value = 0,
-    .min_value = 0,
-    .default_value = 0,
-    .units = RDM_UNITS_NONE,
-    .prefix = RDM_PREFIX_NONE,
-    .description = nullptr,
-};
 
 static size_t dmx_channel_get_handler(dmx_port_t dmx_num, const rdm_parameter_definition_t *definition,
                                       const rdm_header_t *header, const dmx_rx_lease_t *lease) {
@@ -269,13 +202,31 @@ static rdm_parameter_definition_t make_channel_definition(RdmChannelType type, c
   return definition;
 }
 
-void DMXComponent::setup_rdm_() {
+bool DMXComponent::setup_rdm_() {
   const size_t registered_count = this->rdm_channels_.size();
   const size_t count = registered_count > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : registered_count;
 
   if (registered_count > count) {
     ESP_LOGW(TAG, "RDM: limiting registered channels from %u to %u", static_cast<unsigned>(registered_count),
              static_cast<unsigned>(count));
+  }
+
+  // Keep the installed driver's definition (static lifetime) for both views.
+  // Root channel prototypes remain available for PARAMETER_DESCRIPTION and SET to all subdevices.
+  this->rdm_supported_parameters_definition_ =
+      rdm_definition_get(this->dmx_port_, RDM_SUB_DEVICE_ROOT, RDM_PID_SUPPORTED_PARAMETERS);
+  const rdm_pid_t first_pid = count != 0 ? RDM_CHANNEL_PID_BASE : 0;
+  const rdm_pid_t last_pid = count != 0 ? static_cast<rdm_pid_t>(RDM_CHANNEL_PID_BASE + count - 1) : 0;
+  if (this->rdm_supported_parameters_definition_ == nullptr ||
+      this->rdm_supported_parameters_definition_->get.handler == nullptr ||
+      !rdm_set_shared_subdevice_pid_range(this->dmx_port_, first_pid, last_pid)) {
+    ESP_LOGE(TAG, "RDM: failed to configure shared SUPPORTED_PARAMETERS");
+    return false;
+  }
+
+  // The index is an optional accelerator; the linked list remains authoritative.
+  if (!dmx_sub_device_set_index_capacity(this->dmx_port_, count)) {
+    ESP_LOGW(TAG, "RDM: could not allocate subdevice index; using linked list");
   }
 
   // Build all descriptions first so their pointers remain stable.
@@ -325,11 +276,6 @@ void DMXComponent::setup_rdm_() {
         make_channel_definition(channel.type, this->rdm_descriptions_[i].data(), min_value, max_value, default_value));
   }
 
-  if (!rdm_definition_set(this->dmx_port_, RDM_SUB_DEVICE_ROOT, RDM_PID_SUPPORTED_PARAMETERS,
-                          &RDM_SUPPORTED_PARAMETERS_DEFINITION)) {
-    ESP_LOGE(TAG, "RDM: failed to configure root SUPPORTED_PARAMETERS handler");
-  }
-
   this->register_rdm_channels_();
 
   // Synchronize any Number states that became available during setup.
@@ -338,6 +284,7 @@ void DMXComponent::setup_rdm_() {
   if (count == 0) {
     ESP_LOGD(TAG, "RDM enabled; no RX sensor channels registered");
   }
+  return true;
 }
 
 void DMXComponent::register_rdm_channels_() {
@@ -396,11 +343,10 @@ void DMXComponent::register_rdm_channels_() {
       channel.rdm_registration_flags &= ~RDM_REGISTRATION_PARAMETER_ADD_ERROR_LOGGED;
     }
 
-    // Each subdevice needs its own SUPPORTED_PARAMETERS entry so the library
-    // dispatches its GET to the common-list handler below.
+    // Dispatch SUPPORTED_PARAMETERS on each subdevice to the driver's shared-list handler.
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_ADDED) == 0) {
-      if (!dmx_parameter_add(this->dmx_port_, channel.sub_device, RDM_PID_SUPPORTED_PARAMETERS,
-                             DMX_PARAMETER_TYPE_NULL, nullptr, 0)) {
+      if (!dmx_parameter_add(this->dmx_port_, channel.sub_device, RDM_PID_SUPPORTED_PARAMETERS, DMX_PARAMETER_TYPE_NULL,
+                             nullptr, 0)) {
         if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_ADD_ERROR_LOGGED) == 0) {
           ESP_LOGW(TAG, "RDM: failed to add SUPPORTED_PARAMETERS to subdevice %u", channel.sub_device);
           channel.rdm_registration_flags |= RDM_REGISTRATION_SUBDEVICE_SUPPORTED_ADD_ERROR_LOGGED;
@@ -411,7 +357,7 @@ void DMXComponent::register_rdm_channels_() {
     }
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINED) == 0) {
       if (!rdm_definition_set(this->dmx_port_, channel.sub_device, RDM_PID_SUPPORTED_PARAMETERS,
-                              &RDM_SUPPORTED_PARAMETERS_DEFINITION)) {
+                              this->rdm_supported_parameters_definition_)) {
         if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINE_ERROR_LOGGED) == 0) {
           ESP_LOGW(TAG, "RDM: failed to define SUPPORTED_PARAMETERS on subdevice %u", channel.sub_device);
           channel.rdm_registration_flags |= RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINE_ERROR_LOGGED;
@@ -437,8 +383,8 @@ void DMXComponent::register_rdm_channels_() {
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_ROOT_PARAMETER_ADDED) == 0) {
       if (!dmx_parameter_add(this->dmx_port_, RDM_SUB_DEVICE_ROOT, pid, DMX_PARAMETER_TYPE_NULL, nullptr, 0)) {
         if ((channel.rdm_registration_flags & RDM_REGISTRATION_ROOT_PARAMETER_ADD_ERROR_LOGGED) == 0) {
-          ESP_LOGW(TAG, "RDM: failed to add root prototype for channel %u (PID 0x%04X)",
-                   static_cast<unsigned>(i + 1), static_cast<unsigned>(pid));
+          ESP_LOGW(TAG, "RDM: failed to add root prototype for channel %u (PID 0x%04X)", static_cast<unsigned>(i + 1),
+                   static_cast<unsigned>(pid));
           channel.rdm_registration_flags |= RDM_REGISTRATION_ROOT_PARAMETER_ADD_ERROR_LOGGED;
         }
         continue;
@@ -484,10 +430,10 @@ void DMXComponent::register_rdm_channels_() {
 #endif  // ESPHOME_DMX_HAS_RDM
 
 // Only a notification: do not access the component or driver from the ISR.
-void IRAM_ATTR DMXComponent::rx_ready_isr_(dmx_port_t port, void *context, BaseType_t *task_awoken) {
+void IRAM_ATTR DMXComponent::rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken) {
   (void) port;
   (void) context;
-  App.wake_loop_isrsafe(task_awoken);
+  Application::wake_loop_isrsafe(task_awoken);
 }
 
 void DMXComponent::register_rx_callback_() {
@@ -495,7 +441,7 @@ void DMXComponent::register_rx_callback_() {
     // Registration may fail if the UART ISR is active. Retry on the next
     // normal loop iteration, never spin. The loop drains queued frames even
     // before registration succeeds; no initial READY frame is stranded.
-    this->rx_callback_registered_ = dmx_set_rx_ready_callback(this->dmx_port_, rx_ready_isr_, nullptr);
+    this->rx_callback_registered_ = dmx_set_rx_ready_callback(this->dmx_port_, rx_ready_isr, nullptr);
     if (this->rx_callback_registered_)
       App.wake_loop_threadsafe();
   }
@@ -548,7 +494,7 @@ bool DMXComponent::drain_rx_(std::bitset<513> &updated_channels) {
 }
 
 #ifdef ESPHOME_DMX_HAS_RDM
-void DMXComponent::rdm_task_(void *arg) {
+void DMXComponent::rdm_task(void *arg) {
   auto *component = static_cast<DMXComponent *>(arg);
   while (true) {
     // Request ownership and the private RDM snapshot belong to this task.
@@ -751,7 +697,8 @@ void DMXComponent::setup() {
 #ifdef ESPHOME_DMX_HAS_RDM
   if (this->mode_ == DMXMode::DMX_MODE_RX && this->rdm_enabled_) {
     config.rx_dmx_only = false;
-    config.root_device_parameter_count = RDM_ROOT_DEVICE_PARAMETER_CAPACITY;
+    const size_t count = std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS);
+    config.root_device_parameter_count = RDM_BASE_ROOT_PARAMETER_COUNT + count;
     config.product_category = RDM_PRODUCT_CATEGORY_DATA;
     config.sub_device_parameter_count = RDM_SUB_DEVICE_PARAMETER_CAPACITY;
   }
@@ -786,8 +733,14 @@ void DMXComponent::setup() {
         this->mark_failed();
         return;
       }
-      this->setup_rdm_();
-      if (xTaskCreate(rdm_task_, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
+      if (!this->setup_rdm_()) {
+        vSemaphoreDelete(this->rdm_mutex_);
+        this->rdm_mutex_ = nullptr;
+        dmx_driver_delete(this->dmx_port_);
+        this->mark_failed();
+        return;
+      }
+      if (xTaskCreate(rdm_task, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create RDM responder task");
         vSemaphoreDelete(this->rdm_mutex_);
         this->rdm_mutex_ = nullptr;

@@ -1981,7 +1981,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Restore Python
-        uses: ./.github/actions/restore-python
+        uses: $/.github/actions/restore-python
         with:
           python-version: ${{ env.DEFAULT_PYTHON }}
           cache-key: ${{ needs.common.outputs.cache-key }}
@@ -2036,6 +2036,7 @@ jobs:
       - memory-impact-target-branch
       - memory-impact-pr-branch
       - memory-impact-comment
+      - dmx-22m-ab
     if: always()
     steps:
       - name: Check job results
