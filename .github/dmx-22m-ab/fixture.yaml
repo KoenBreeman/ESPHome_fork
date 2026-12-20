@@ -1,0 +1,606 @@
+patch: |
+  diff --git a/esphome/components/dmx/dmx.cpp b/esphome/components/dmx/dmx.cpp
+  index 1d2ec44eb674b40ec2ea38d11070ed5edb5c5985..3036ba9c5daf59c02fc3ec7ba9a6783961513540 100644
+  --- a/esphome/components/dmx/dmx.cpp
+  +++ b/esphome/components/dmx/dmx.cpp
+  @@ -15,6 +15,8 @@
+   #include "dmx/include/service.h"
+   #include "rdm/responder/include/utils.h"
+   #include <cstdio>
+  +#include <atomic>      // MEASUREMENT K14
+  +#include "esp_timer.h"  // MEASUREMENT K14
+   #endif
+
+   namespace esphome::dmx {
+  @@ -25,6 +27,8 @@
+   // Manufacturer-specific PID range for RX sensor channels.
+   static constexpr rdm_pid_t RDM_CHANNEL_PID_BASE = 0x8001;
+   static constexpr size_t RDM_MAX_CHANNELS = 104;
+  +// Local A/B experiment only. Both variants keep the subdevice index disabled.
+  +static constexpr bool RDM_AB_USE_DRIVER_HANDLER = false;
+   // esp_dmx registers 11 root parameters with the configuration used below:
+   // DISC_UNIQUE_BRANCH, DISC_MUTE, DISC_UN_MUTE, DEVICE_INFO, SOFTWARE_VERSION_LABEL,
+   // IDENTIFY_DEVICE, QUEUED_MESSAGE, MANUFACTURER_LABEL, DEVICE_LABEL,
+  @@ -149,6 +153,27 @@
+       .description = nullptr,
+   };
+
+  +// Capture the installed driver's handler before replacing the root definition.
+  +// The component-owned definition has stable lifetime through registration and K14 wrapping.
+  +static bool configure_supported_parameters_ab(dmx_port_t port, size_t count,
+  +                                                rdm_parameter_definition_t &selected) {
+  +  if (count > RDM_MAX_CHANNELS)
+  +    return false;
+  +  const auto *installed = rdm_definition_get(port, RDM_SUB_DEVICE_ROOT, RDM_PID_SUPPORTED_PARAMETERS);
+  +  if (installed == nullptr || installed->get.handler == nullptr)
+  +    return false;
+  +  const auto driver_handler = installed->get.handler;
+  +  if (!dmx_sub_device_set_index_capacity(port, 0) ||
+  +      !rdm_set_shared_subdevice_pid_range(
+  +          port, count ? RDM_CHANNEL_PID_BASE : 0,
+  +          count ? static_cast<rdm_pid_t>(RDM_CHANNEL_PID_BASE + count - 1) : 0))
+  +    return false;
+  +  selected = RDM_SUPPORTED_PARAMETERS_DEFINITION;
+  +  if (RDM_AB_USE_DRIVER_HANDLER)
+  +    selected.get.handler = driver_handler;
+  +  return rdm_definition_set(port, RDM_SUB_DEVICE_ROOT, RDM_PID_SUPPORTED_PARAMETERS, &selected);
+  +}
+  +
+   static size_t dmx_channel_get_handler(dmx_port_t dmx_num, const rdm_parameter_definition_t *definition,
+                                         const rdm_header_t *header, const dmx_rx_lease_t *lease) {
+     (void) lease;
+  @@ -269,7 +294,7 @@
+     return definition;
+   }
+
+  -void DMXComponent::setup_rdm_() {
+  +bool DMXComponent::setup_rdm_() {
+     const size_t registered_count = this->rdm_channels_.size();
+     const size_t count = registered_count > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : registered_count;
+
+  @@ -325,10 +350,12 @@
+           make_channel_definition(channel.type, this->rdm_descriptions_[i].data(), min_value, max_value, default_value));
+     }
+
+  -  if (!rdm_definition_set(this->dmx_port_, RDM_SUB_DEVICE_ROOT, RDM_PID_SUPPORTED_PARAMETERS,
+  -                          &RDM_SUPPORTED_PARAMETERS_DEFINITION)) {
+  -    ESP_LOGE(TAG, "RDM: failed to configure root SUPPORTED_PARAMETERS handler");
+  -  }
+  +  if (!configure_supported_parameters_ab(this->dmx_port_, count, this->rdm_supported_parameters_definition_)) {
+  +    ESP_LOGE(TAG, "RDM A/B: failed to configure SUPPORTED_PARAMETERS; test invalid");
+  +    return false;
+  +  }
+  +  ESP_LOGI(TAG, "RDM A/B: handler=%s index=off channels=%u", RDM_AB_USE_DRIVER_HANDLER ? "driver" : "component",
+  +           static_cast<unsigned>(count));
+
+     this->register_rdm_channels_();
+
+  @@ -338,6 +365,7 @@
+     if (count == 0) {
+       ESP_LOGD(TAG, "RDM enabled; no RX sensor channels registered");
+     }
+  +  return true;
+   }
+
+   void DMXComponent::register_rdm_channels_() {
+  @@ -411,7 +439,7 @@
+       }
+       if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINED) == 0) {
+         if (!rdm_definition_set(this->dmx_port_, channel.sub_device, RDM_PID_SUPPORTED_PARAMETERS,
+  -                              &RDM_SUPPORTED_PARAMETERS_DEFINITION)) {
+  +                              &this->rdm_supported_parameters_definition_)) {
+           if ((channel.rdm_registration_flags & RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINE_ERROR_LOGGED) == 0) {
+             ESP_LOGW(TAG, "RDM: failed to define SUPPORTED_PARAMETERS on subdevice %u", channel.sub_device);
+             channel.rdm_registration_flags |= RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINE_ERROR_LOGGED;
+  @@ -480,6 +508,350 @@
+       }
+     }
+   }
+  +
+  +// ===================================================================================================================
+  +// MEASUREMENT K14 (test build only, not for upstream). Timing of EVERY request the rdm_rx task handles, kept in a RAM
+  +// ring buffer and printed by the main loop only while no request arrived for 1.5 s (between the controller rounds).
+  +// Nothing is logged in the request path. Reference of all times: metadata.completion_observed_us of the request (ISR
+  +// time of the request end; esp_dmx measures its responder deadline in dmx_send_num() from the same value).
+  +// Handler entry / return: every RDM parameter definition registered at the time the measurement starts (root and all
+  +// sub-devices, the esp_dmx handlers as well as the handlers of this component) is replaced by a copy whose handler
+  +// pointer is a small wrapper. The wrapper stamps entry and return and calls the original handler with the ORIGINAL
+  +// definition, so the handlers see exactly what they saw before. Only the stamping (2 x esp_timer_get_time()) is added.
+  +// The long main loop: every call of DMXComponent::loop() in RX mode that takes 20 ms or more is stored with the time of
+  +// each of its sections and printed the same way.
+  +// ===================================================================================================================
+  +namespace k14 {
+  +static const char *const TAG_K14 = "k14";
+  +static constexpr uint32_t RING = 1024;          // records; a controller round has about 300 (8 sub-devices) / 500 (104)
+  +static constexpr uint32_t IDLE_MS = 1500;       // print only when the last request is at least this old
+  +static constexpr uint32_t BATCH_GAP_MS = 20;    // at most one batch per 20 ms
+  +static constexpr int BATCH_LINES = 3;           // lines per batch (keeps the web server event stream from refusing lines)
+  +static constexpr int64_t LONG_LOOP_US = 20000;  // loop() calls of 20 ms or more are stored
+  +static constexpr size_t WRAP_MAX = 160;
+  +
+  +static inline uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+  +
+  +// state of the request in progress; written only by the rdm_rx task (wrapper + rdm_task_)
+  +struct Cur {
+  +  int64_t t_entry;
+  +  int64_t t_ready;
+  +  uint32_t size;
+  +  uint8_t calls;
+  +  uint8_t core_entry;
+  +};
+  +static Cur cur{};
+  +
+  +struct Wrap {
+  +  rdm_parameter_definition_t def;  // first member: esp_dmx passes a pointer to it as 'definition'
+  +  const rdm_parameter_definition_t *orig;
+  +};
+  +static Wrap wraps[WRAP_MAX];
+  +static size_t wrap_count = 0;
+  +static uint32_t wrap_set_count = 0, wrap_failed = 0;
+  +static int64_t wrap_us = 0;
+  +static bool wrapped = false;
+  +
+  +static size_t wrap_get(dmx_port_t n, const rdm_parameter_definition_t *d, const rdm_header_t *h, const dmx_rx_lease_t *l) {
+  +  const Wrap *w = reinterpret_cast<const Wrap *>(d);
+  +  cur.t_entry = esp_timer_get_time();
+  +  cur.core_entry = static_cast<uint8_t>(xPortGetCoreID());
+  +  const size_t s = w->orig->get.handler(n, w->orig, h, l);
+  +  cur.t_ready = esp_timer_get_time();
+  +  cur.size = static_cast<uint32_t>(s);
+  +  cur.calls++;
+  +  return s;
+  +}
+  +static size_t wrap_set(dmx_port_t n, const rdm_parameter_definition_t *d, const rdm_header_t *h, const dmx_rx_lease_t *l) {
+  +  const Wrap *w = reinterpret_cast<const Wrap *>(d);
+  +  cur.t_entry = esp_timer_get_time();
+  +  cur.core_entry = static_cast<uint8_t>(xPortGetCoreID());
+  +  const size_t s = w->orig->set.handler(n, w->orig, h, l);
+  +  cur.t_ready = esp_timer_get_time();
+  +  cur.size = static_cast<uint32_t>(s);
+  +  cur.calls++;
+  +  return s;
+  +}
+  +
+  +static const rdm_parameter_definition_t *wrap_of(const rdm_parameter_definition_t *orig) {
+  +  for (size_t i = 0; i < wrap_count; i++) {
+  +    if (&wraps[i].def == orig)
+  +      return orig;  // already the wrapper
+  +    if (wraps[i].orig == orig)
+  +      return &wraps[i].def;  // same definition on another device (sub-devices share definitions)
+  +  }
+  +  if (wrap_count >= WRAP_MAX)
+  +    return nullptr;
+  +  Wrap &w = wraps[wrap_count++];
+  +  w.def = *orig;
+  +  w.orig = orig;
+  +  if (orig->get.handler != nullptr)
+  +    w.def.get.handler = wrap_get;
+  +  if (orig->set.handler != nullptr)
+  +    w.def.set.handler = wrap_set;
+  +  return &w.def;
+  +}
+  +
+  +static void wrap_device(dmx_port_t port, rdm_sub_device_t sub, uint32_t capacity) {
+  +  for (uint32_t i = 0; i < capacity; i++) {
+  +    const rdm_pid_t pid = dmx_parameter_at(port, sub, i);
+  +    if (pid == 0)
+  +      break;
+  +    const rdm_parameter_definition_t *d = rdm_definition_get(port, sub, pid);
+  +    if (d == nullptr)
+  +      continue;
+  +    const rdm_parameter_definition_t *w = wrap_of(d);
+  +    if (w == nullptr) {
+  +      wrap_failed++;
+  +    } else if (w != d) {
+  +      if (rdm_definition_set(port, sub, pid, w)) {
+  +        wrap_set_count++;
+  +      } else {
+  +        wrap_failed++;
+  +      }
+  +    }
+  +  }
+  +}
+  +
+  +// one record per request
+  +struct Rec {
+  +  uint32_t no;     // request number since boot
+  +  uint32_t t_ms;   // completion_observed_us / 1000 (device time)
+  +  int32_t rx;      // -> rdm_receive_request() returned
+  +  int32_t mx;      // -> rdm_mutex_ taken
+  +  int32_t he;      // -> handler entry (-1: no handler called)
+  +  int32_t hr;      // -> handler returned = response ready (-1: no handler called)
+  +  int32_t dn;      // -> rdm_send_response() returned
+  +  uint16_t pid, sub;
+  +  uint16_t nack;   // NACK reason of the response found in the TX buffer
+  +  uint16_t hsize;  // return value of the handler (response size), 0xFFFF: no handler called
+  +  uint8_t cc, tn;
+  +  uint8_t dst;     // 'A' = own UID, 'B' = broadcast, 'O' = other UID, '-' = not an RDM request
+  +  uint8_t flags;   // bit0 sent (rdm_send_response() true), bit3 handler ran, bit4 definitions wrapped, bit5 pending copy
+  +                   // valid, bit6 pending copy owned by this task, bit7 RX error in the metadata
+  +  uint8_t cores;   // bit0 core after rdm_receive_request(), bit1 core before rdm_send_response(), bit2 core at handler
+  +                   // entry, bit3 core after rdm_send_response(), bit4 more than one handler call
+  +  uint8_t rsp;     // response found in the TX buffer for THIS request (same TN, PID, CC + 1): 0 none, 1 ACK, 2 ACK_TIMER,
+  +                   // 3 NACK, 4 ACK_OVERFLOW, 0x10 DUB answer (handler returned a size and the buffer holds a DUB answer)
+  +};
+  +static Rec ring[RING];
+  +static std::atomic<uint32_t> ring_head{0};
+  +static std::atomic<uint32_t> ring_tail{0};
+  +static std::atomic<uint32_t> ring_overflow{0};
+  +static std::atomic<uint32_t> last_request_ms{0};
+  +static uint32_t request_no = 0;  // rdm_rx task only
+  +
+  +// request header and state of the private request copy (rx_pending_rdm_*), read by the rdm_rx task right after
+  +// rdm_receive_request() returned (only this task writes that copy)
+  +struct Pre {
+  +  int64_t req_end;
+  +  uint16_t pid, sub;
+  +  uint8_t cc, tn, dst, flags;
+  +};
+  +static inline Pre pre(dmx_port_t port) {
+  +  Pre p{};
+  +  dmx_driver_t *const d = dmx_driver[port];
+  +  const uint8_t *const q = d->rx_pending_rdm_data;
+  +  p.req_end = d->rx_pending_rdm_lease.metadata.completion_observed_us;
+  +  if (d->rx_pending_rdm_lease.metadata.size >= 24 && q[0] == 0xCC) {
+  +    p.cc = q[20];
+  +    p.pid = static_cast<uint16_t>((q[21] << 8) | q[22]);
+  +    p.sub = static_cast<uint16_t>((q[18] << 8) | q[19]);
+  +    p.tn = q[15];
+  +    const uint16_t man = static_cast<uint16_t>((q[3] << 8) | q[4]);
+  +    const uint32_t dev = (static_cast<uint32_t>(q[5]) << 24) | (static_cast<uint32_t>(q[6]) << 16) |
+  +                         (static_cast<uint32_t>(q[7]) << 8) | q[8];
+  +    p.dst = (man == d->uid.man_id && dev == d->uid.dev_id) ? 'A' : dev == 0xFFFFFFFF ? 'B' : 'O';
+  +  } else {
+  +    p.dst = '-';
+  +  }
+  +  p.flags = static_cast<uint8_t>((d->rx_pending_rdm_valid ? 0x20 : 0) |
+  +                                 (d->rx_pending_rdm_owner == xTaskGetCurrentTaskHandle() ? 0x40 : 0) |
+  +                                 (d->rx_pending_rdm_lease.metadata.error != DMX_OK ? 0x80 : 0));
+  +  return p;
+  +}
+  +
+  +static inline int32_t since(int64_t t, int64_t ref) {
+  +  if (ref <= 0)
+  +    return -2;
+  +  const int64_t v = t - ref;
+  +  return v > 2000000000 ? 2000000000 : v < -2000000000 ? -2000000000 : static_cast<int32_t>(v);
+  +}
+  +
+  +// rdm_rx task, after rdm_send_response() returned and rdm_mutex_ was given back
+  +static void store(dmx_port_t port, const Pre &p, int64_t t_recv, int64_t t_mutex, int64_t t_done, bool sent,
+  +                  uint8_t cores) {
+  +  const uint32_t no = ++request_no;
+  +  last_request_ms.store(static_cast<uint32_t>(t_done / 1000), std::memory_order_release);
+  +  const uint32_t h = ring_head.load(std::memory_order_relaxed);
+  +  if (h - ring_tail.load(std::memory_order_acquire) >= RING) {
+  +    ring_overflow.fetch_add(1, std::memory_order_relaxed);
+  +    return;
+  +  }
+  +  Rec &r = ring[h % RING];
+  +  r.no = no;
+  +  r.t_ms = p.req_end > 0 ? static_cast<uint32_t>(p.req_end / 1000) : 0;
+  +  r.rx = since(t_recv, p.req_end);
+  +  r.mx = since(t_mutex, p.req_end);
+  +  const bool handler = cur.calls > 0;
+  +  r.he = handler ? since(cur.t_entry, p.req_end) : -1;
+  +  r.hr = handler ? since(cur.t_ready, p.req_end) : -1;
+  +  r.dn = since(t_done, p.req_end);
+  +  r.pid = p.pid;
+  +  r.sub = p.sub;
+  +  r.cc = p.cc;
+  +  r.tn = p.tn;
+  +  r.dst = p.dst;
+  +  r.hsize = handler ? static_cast<uint16_t>(cur.size > 0xFFFE ? 0xFFFE : cur.size) : 0xFFFF;
+  +  r.flags = static_cast<uint8_t>((sent ? 0x01 : 0) | (handler ? 0x08 : 0) | (wrapped ? 0x10 : 0) | p.flags);
+  +  r.cores = static_cast<uint8_t>(cores | (handler ? ((cur.core_entry & 1) << 2) : 0) | (cur.calls > 1 ? 0x10 : 0));
+  +  r.rsp = 0;
+  +  r.nack = 0;
+  +  const uint8_t *const tx = dmx_driver[port]->dmx.data;
+  +  if (p.dst != '-' && tx[0] == 0xCC && tx[15] == p.tn && tx[20] == static_cast<uint8_t>(p.cc + 1) &&
+  +      ((tx[21] << 8) | tx[22]) == p.pid) {
+  +    r.rsp = static_cast<uint8_t>(tx[16] + 1);
+  +    if (tx[16] == 0x02)
+  +      r.nack = static_cast<uint16_t>((tx[24] << 8) | tx[25]);
+  +  } else if (p.pid == 0x0001 && handler && cur.size > 0 && (tx[0] == 0xFE || tx[0] == 0xAA)) {
+  +    r.rsp = 0x10;
+  +  }
+  +  ring_head.store(h + 1, std::memory_order_release);
+  +}
+  +
+  +// main loop only
+  +struct LoopEv {
+  +  uint32_t t_ms;
+  +  int32_t total, rxcb, drain, reg, s2n, n2s, wrap, tmo, pub;
+  +  uint16_t updated;
+  +  uint8_t new_frame, s2n_ran, timeout;
+  +};
+  +static constexpr size_t LOOP_EV_MAX = 16;
+  +static LoopEv loop_ev[LOOP_EV_MAX];
+  +static size_t loop_ev_in = 0, loop_ev_out = 0;
+  +static uint32_t loop_ev_lost = 0, loop_long_total = 0;
+  +static int32_t loop_max[9] = {};  // total, rxcb, drain, reg, s2n, n2s, wrap, tmo, pub since the last summary
+  +static uint32_t line_seq = 0, flushed = 0, flushed_first = 0, flushed_last = 0, last_batch_ms = 0;
+  +static int64_t batch_max_us = 0;
+  +static bool summary_pending = false, info_pending = false;
+  +static int info_core = -9;
+  +static unsigned info_prio = 0;
+  +static size_t info_subs = 0;
+  +
+  +// t[0] = start of loop() in RX mode, t[1..8] = end of the sections rxcb, drain, reg, s2n, n2s, wrap, tmo, pub
+  +static void loop_record(const int64_t *t, uint16_t updated, bool new_frame, bool s2n_ran, bool timeout) {
+  +  int32_t v[9];
+  +  v[0] = static_cast<int32_t>(t[8] - t[0]);
+  +  for (int i = 1; i < 9; i++)
+  +    v[i] = static_cast<int32_t>(t[i] - t[i - 1]);
+  +  for (int i = 0; i < 9; i++)
+  +    loop_max[i] = std::max(loop_max[i], v[i]);
+  +  if (v[0] < LONG_LOOP_US)
+  +    return;
+  +  loop_long_total++;
+  +  if (loop_ev_in - loop_ev_out >= LOOP_EV_MAX) {
+  +    loop_ev_lost++;
+  +    return;
+  +  }
+  +  LoopEv &e = loop_ev[loop_ev_in % LOOP_EV_MAX];
+  +  e.t_ms = static_cast<uint32_t>(t[0] / 1000);
+  +  e.total = v[0];
+  +  e.rxcb = v[1];
+  +  e.drain = v[2];
+  +  e.reg = v[3];
+  +  e.s2n = v[4];
+  +  e.n2s = v[5];
+  +  e.wrap = v[6];
+  +  e.tmo = v[7];
+  +  e.pub = v[8];
+  +  e.updated = updated;
+  +  e.new_frame = new_frame;
+  +  e.s2n_ran = s2n_ran;
+  +  e.timeout = timeout;
+  +  loop_ev_in++;
+  +}
+  +
+  +static void flush() {
+  +  const uint32_t now = now_ms();
+  +  if (now - last_request_ms.load(std::memory_order_acquire) < IDLE_MS || now - last_batch_ms < BATCH_GAP_MS)
+  +    return;
+  +  const int64_t f0 = esp_timer_get_time();
+  +  int lines = 0;
+  +  if (info_pending) {
+  +    info_pending = false;
+  +    lines++;
+  +    ESP_LOGI(TAG_K14,
+  +             "K14W #%u: definitions wrapped: %u unique, %u entries replaced, %u failed, %lld us | rdm_rx core affinity %d "
+  +             "priority %u | sub-devices %u | ring %u records",
+  +             static_cast<unsigned>(++line_seq), static_cast<unsigned>(wrap_count), static_cast<unsigned>(wrap_set_count),
+  +             static_cast<unsigned>(wrap_failed), static_cast<long long>(wrap_us), info_core, info_prio,
+  +             static_cast<unsigned>(info_subs), static_cast<unsigned>(RING));
+  +  }
+  +  while (lines < BATCH_LINES && loop_ev_out < loop_ev_in) {
+  +    const LoopEv &e = loop_ev[loop_ev_out % LOOP_EV_MAX];
+  +    ESP_LOGI(TAG_K14,
+  +             "K14L #%u t=%u total=%d rxcb=%d drain=%d reg=%d s2n=%d n2s=%d wrap=%d tmo=%d pub=%d new=%u upd=%u "
+  +             "s2nrun=%u timeout=%u",
+  +             static_cast<unsigned>(++line_seq), static_cast<unsigned>(e.t_ms), static_cast<int>(e.total),
+  +             static_cast<int>(e.rxcb), static_cast<int>(e.drain), static_cast<int>(e.reg), static_cast<int>(e.s2n),
+  +             static_cast<int>(e.n2s), static_cast<int>(e.wrap), static_cast<int>(e.tmo), static_cast<int>(e.pub),
+  +             static_cast<unsigned>(e.new_frame), static_cast<unsigned>(e.updated), static_cast<unsigned>(e.s2n_ran),
+  +             static_cast<unsigned>(e.timeout));
+  +    loop_ev_out++;
+  +    lines++;
+  +    summary_pending = true;
+  +  }
+  +  while (lines < BATCH_LINES) {
+  +    const uint32_t t = ring_tail.load(std::memory_order_relaxed);
+  +    if (t == ring_head.load(std::memory_order_acquire))
+  +      break;
+  +    const Rec r = ring[t % RING];
+  +    ring_tail.store(t + 1, std::memory_order_release);
+  +    ESP_LOGI(TAG_K14,
+  +             "K14R #%u n=%u t=%u cc=%02X pid=%04X sub=%u tn=%u dst=%c sent=%u rsp=%u nack=%u hsz=%d core=%u%u%c%u "
+  +             "hc=%u fl=%02X rx=%d mx=%d he=%d hr=%d dn=%d",
+  +             static_cast<unsigned>(++line_seq), static_cast<unsigned>(r.no), static_cast<unsigned>(r.t_ms),
+  +             static_cast<unsigned>(r.cc), static_cast<unsigned>(r.pid), static_cast<unsigned>(r.sub),
+  +             static_cast<unsigned>(r.tn), static_cast<char>(r.dst), static_cast<unsigned>(r.flags & 0x01),
+  +             static_cast<unsigned>(r.rsp), static_cast<unsigned>(r.nack),
+  +             r.hsize == 0xFFFF ? -1 : static_cast<int>(r.hsize), static_cast<unsigned>(r.cores & 0x01),
+  +             static_cast<unsigned>((r.cores >> 1) & 0x01),
+  +             (r.flags & 0x08) ? static_cast<char>('0' + ((r.cores >> 2) & 0x01)) : '-',
+  +             static_cast<unsigned>((r.cores >> 3) & 0x01),
+  +             static_cast<unsigned>((r.cores & 0x10) ? 2 : (r.flags & 0x08) ? 1 : 0), static_cast<unsigned>(r.flags),
+  +             static_cast<int>(r.rx), static_cast<int>(r.mx), static_cast<int>(r.he), static_cast<int>(r.hr),
+  +             static_cast<int>(r.dn));
+  +    if (flushed == 0)
+  +      flushed_first = r.no;
+  +    flushed_last = r.no;
+  +    flushed++;
+  +    lines++;
+  +    summary_pending = true;
+  +  }
+  +  if (lines > 0) {
+  +    last_batch_ms = now;
+  +    batch_max_us = std::max(batch_max_us, esp_timer_get_time() - f0);
+  +    return;
+  +  }
+  +  if (summary_pending) {
+  +    summary_pending = false;
+  +    last_batch_ms = now;
+  +    ESP_LOGI(TAG_K14,
+  +             "K14S #%u: records %u (n %u..%u), ring overflow %u, batch max %lld us | loop max us: total %d rxcb %d drain "
+  +             "%d reg %d s2n %d n2s %d wrap %d tmo %d pub %d | long loops %u (not stored %u)",
+  +             static_cast<unsigned>(++line_seq), static_cast<unsigned>(flushed), static_cast<unsigned>(flushed_first),
+  +             static_cast<unsigned>(flushed_last), static_cast<unsigned>(ring_overflow.load(std::memory_order_relaxed)),
+  +             static_cast<long long>(batch_max_us), static_cast<int>(loop_max[0]), static_cast<int>(loop_max[1]),
+  +             static_cast<int>(loop_max[2]), static_cast<int>(loop_max[3]), static_cast<int>(loop_max[4]),
+  +             static_cast<int>(loop_max[5]), static_cast<int>(loop_max[6]), static_cast<int>(loop_max[7]),
+  +             static_cast<int>(loop_max[8]), static_cast<unsigned>(loop_long_total), static_cast<unsigned>(loop_ev_lost));
+  +    flushed = 0;
+  +    batch_max_us = 0;
+  +    for (auto &m : loop_max)
+  +      m = 0;
+  +  }
+  +}
+  +}  // namespace k14
+
+   #endif  // ESPHOME_DMX_HAS_RDM
+
+  @@ -557,11 +929,22 @@
+         vTaskDelay(1);
+         continue;
+       }
+  +    const int64_t k14_t_recv = esp_timer_get_time();                       // MEASUREMENT K14
+  +    const uint8_t k14_core_recv = static_cast<uint8_t>(xPortGetCoreID());  // MEASUREMENT K14
+  +    const k14::Pre k14_pre = k14::pre(component->dmx_port_);               // MEASUREMENT K14
+       if (xSemaphoreTake(component->rdm_mutex_, portMAX_DELAY) == pdTRUE) {
+  -      rdm_send_response(component->dmx_port_);
+  +      const int64_t k14_t_mutex = esp_timer_get_time();                        // MEASUREMENT K14
+  +      const uint8_t k14_core_before = static_cast<uint8_t>(xPortGetCoreID());  // MEASUREMENT K14
+  +      k14::cur.calls = 0;                                                      // MEASUREMENT K14
+  +      const bool k14_sent = rdm_send_response(component->dmx_port_);           // MEASUREMENT K14: return value kept
+  +      const int64_t k14_t_done = esp_timer_get_time();                         // MEASUREMENT K14
+  +      const uint8_t k14_core_after = static_cast<uint8_t>(xPortGetCoreID());   // MEASUREMENT K14
+         component->rdm_update_pending_.store(true, std::memory_order_release);
+         xSemaphoreGive(component->rdm_mutex_);
+         App.wake_loop_threadsafe();
+  +      // MEASUREMENT K14: one record into the RAM ring buffer, after the response and outside rdm_mutex_ (no logging here)
+  +      k14::store(component->dmx_port_, k14_pre, k14_t_recv, k14_t_mutex, k14_t_done, k14_sent,
+  +                 static_cast<uint8_t>((k14_core_recv & 1) | ((k14_core_before & 1) << 1) | ((k14_core_after & 1) << 3)));
+       }
+     }
+   }
+  @@ -786,7 +1169,13 @@
+           this->mark_failed();
+           return;
+         }
+  -      this->setup_rdm_();
+  +      if (!this->setup_rdm_()) {
+  +        vSemaphoreDelete(this->rdm_mutex_);
+  +        this->rdm_mutex_ = nullptr;
+  +        dmx_driver_delete(this->dmx_port_);
+  +        this->mark_failed();
+  +        return;
+  +      }
+         if (xTaskCreate(rdm_task_, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
+           ESP_LOGE(TAG, "Failed to create RDM responder task");
+           vSemaphoreDelete(this->rdm_mutex_);
+  @@ -829,9 +1218,21 @@
+
+     // RX mode: receive DMX.
+     if (this->mode_ == DMXMode::DMX_MODE_RX) {
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    // MEASUREMENT K14: k14_t[0] = start, k14_t[1..8] = end of rxcb, drain, reg, s2n, n2s, wrap, tmo, pub
+  +    int64_t k14_t[9];
+  +    bool k14_s2n_ran = false, k14_timeout = false;
+  +    k14_t[0] = esp_timer_get_time();
+  +#endif
+       this->register_rx_callback_();
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    k14_t[1] = esp_timer_get_time();  // MEASUREMENT K14
+  +#endif
+       std::bitset<513> updated_channels;
+       bool new_frame = this->drain_rx_(updated_channels);
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    k14_t[2] = k14_t[3] = k14_t[4] = k14_t[5] = k14_t[6] = esp_timer_get_time();  // MEASUREMENT K14
+  +#endif
+
+   #ifdef ESPHOME_DMX_HAS_RDM
+       if (this->rdm_enabled_) {
+  @@ -839,14 +1240,36 @@
+           this->register_rdm_channels_();
+           xSemaphoreGive(this->rdm_mutex_);
+         }
+  +      k14_t[3] = esp_timer_get_time();  // MEASUREMENT K14
+
+         // Apply RDM address changes received from the controller before publishing sensors.
+         if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel)) {
+  +        k14_s2n_ran = true;  // MEASUREMENT K14
+           this->sync_rdm_to_numbers_();
+         }
+  +      k14_t[4] = esp_timer_get_time();  // MEASUREMENT K14
+
+         // Apply changes made through ESPHome Number entities.
+         this->sync_numbers_to_rdm_();
+  +      k14_t[5] = esp_timer_get_time();  // MEASUREMENT K14
+  +
+  +      // MEASUREMENT K14: wrap the handlers once, after the registration is complete, under rdm_mutex_
+  +      if (!k14::wrapped && this->rdm_registration_complete_ && xSemaphoreTake(this->rdm_mutex_, 0) == pdTRUE) {
+  +        const int64_t w0 = esp_timer_get_time();
+  +        const size_t registered = this->rdm_channels_.size();
+  +        const size_t subs = registered > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : registered;
+  +        k14::wrap_device(this->dmx_port_, RDM_SUB_DEVICE_ROOT, RDM_ROOT_DEVICE_PARAMETER_CAPACITY + 16);
+  +        for (size_t s = 1; s <= subs; s++)
+  +          k14::wrap_device(this->dmx_port_, static_cast<rdm_sub_device_t>(s), RDM_SUB_DEVICE_PARAMETER_CAPACITY + 16);
+  +        k14::wrapped = true;
+  +        xSemaphoreGive(this->rdm_mutex_);
+  +        k14::wrap_us = esp_timer_get_time() - w0;
+  +        k14::info_subs = subs;
+  +        k14::info_core = this->rdm_task_handle_ != nullptr ? static_cast<int>(xTaskGetCoreID(this->rdm_task_handle_)) : -1;
+  +        k14::info_prio = this->rdm_task_handle_ != nullptr ? static_cast<unsigned>(uxTaskPriorityGet(this->rdm_task_handle_)) : 0;
+  +        k14::info_pending = true;
+  +      }
+  +      k14_t[6] = esp_timer_get_time();  // MEASUREMENT K14
+       }
+   #endif
+
+  @@ -860,8 +1283,14 @@
+         if (!new_frame) {
+           this->publish_timeout_();
+           this->rx_timeout_triggered_ = true;
+  -      }
+  -    }
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +        k14_timeout = true;  // MEASUREMENT K14
+  +#endif
+  +      }
+  +    }
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    k14_t[7] = esp_timer_get_time();  // MEASUREMENT K14
+  +#endif
+
+   #ifdef USE_SENSOR
+       bool publish = new_frame;
+  @@ -875,6 +1304,13 @@
+         this->publish_inputs_(updated_channels);
+   #endif
+
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    // MEASUREMENT K14: section times of this call (stored if >= 20 ms), then print stored records during a pause
+  +    k14_t[8] = esp_timer_get_time();
+  +    k14::loop_record(k14_t, static_cast<uint16_t>(updated_channels.count()), new_frame, k14_s2n_ran, k14_timeout);
+  +    if (this->rdm_enabled_)
+  +      k14::flush();
+  +#endif
+       return;
+     }
+
+  diff --git a/esphome/components/dmx/dmx.h b/esphome/components/dmx/dmx.h
+  index 8c925a561eb152924b3b64c46b4dc567c3cc8fc0..8c4d4035bb065db60ecd014e471393c302e5e5b8 100644
+  --- a/esphome/components/dmx/dmx.h
+  +++ b/esphome/components/dmx/dmx.h
+  @@ -176,7 +176,7 @@
+   #endif
+
+   #ifdef ESPHOME_DMX_HAS_RDM
+  -  void setup_rdm_();
+  +  bool setup_rdm_();
+     void register_rdm_channels_();
+     void sync_rdm_to_numbers_();
+     void sync_numbers_to_rdm_();
+  @@ -242,6 +242,7 @@
+     [[no_unique_address]] SlotList<rdm_parameter_definition_t, DMX_STATIC_SENSOR_COUNT + DMX_DYNAMIC_SENSOR_COUNT>
+         rdm_definitions_{};
+
+  +  rdm_parameter_definition_t rdm_supported_parameters_definition_{};
+     bool rdm_registration_complete_{false};
+     SemaphoreHandle_t rdm_mutex_{nullptr};
+     TaskHandle_t rdm_task_handle_{nullptr};
+  diff --git a/esphome/components/dmx/__init__.py b/esphome/components/dmx/__init__.py
+  index 43eb07dcd078ac56c317bec233f74afaf809c7fd..23e2b6ed202dce66f1b8d8e8085cef20fd526699 100644
+  --- a/esphome/components/dmx/__init__.py
+  +++ b/esphome/components/dmx/__init__.py
+  @@ -182,5 +182,5 @@
+           name="esp_dmx",
+           repo="https://github.com/KoenBreeman/esp_dmx.git",
+           # Test candidate; release tag only after review and hardware validation.
+  -        ref="64c9c0965e6bfce83f8f5c7268d4f441f3965ca8",
+  +        ref="cf7966b2682a3d9afe82391b7cf842c81a66d376",
+       )

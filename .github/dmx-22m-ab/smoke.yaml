@@ -1,0 +1,681 @@
+# Compile-only. GPIO assignment is synthetic. Do not flash.
+esphome:
+  name: dmx-ab-test
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+logger:
+  level: INFO
+external_components:
+  - source:
+      type: local
+      path: '@COMPONENTS@'
+    components: [dmx]
+dmx:
+  id: dmx_rx
+  mode: rx
+  uart_num: 1
+  tx_pin: 17
+  rx_pin: 16
+  rts_pin: 4
+  timeout: 250ms
+  rdm: true
+number:
+  - platform: template
+    name: "Address 101"
+    id: address_101
+    min_value: 1
+    max_value: 512
+    step: 1
+    initial_value: 101
+    optimistic: true
+  - platform: template
+    name: "Address 102"
+    id: address_102
+    min_value: 1
+    max_value: 512
+    step: 1
+    initial_value: 102
+    optimistic: true
+  - platform: template
+    name: "Address 103"
+    id: address_103
+    min_value: 1
+    max_value: 512
+    step: 1
+    initial_value: 103
+    optimistic: true
+  - platform: template
+    name: "Address 104"
+    id: address_104
+    min_value: 1
+    max_value: 512
+    step: 1
+    initial_value: 104
+    optimistic: true
+sensor:
+  - platform: dmx
+    name: "Channel 1"
+    dmx_id: dmx_rx
+    channel: 1
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 2"
+    dmx_id: dmx_rx
+    channel: 2
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 3"
+    dmx_id: dmx_rx
+    channel: 3
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 4"
+    dmx_id: dmx_rx
+    channel: 4
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 5"
+    dmx_id: dmx_rx
+    channel: 5
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 6"
+    dmx_id: dmx_rx
+    channel: 6
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 7"
+    dmx_id: dmx_rx
+    channel: 7
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 8"
+    dmx_id: dmx_rx
+    channel: 8
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 9"
+    dmx_id: dmx_rx
+    channel: 9
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 10"
+    dmx_id: dmx_rx
+    channel: 10
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 11"
+    dmx_id: dmx_rx
+    channel: 11
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 12"
+    dmx_id: dmx_rx
+    channel: 12
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 13"
+    dmx_id: dmx_rx
+    channel: 13
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 14"
+    dmx_id: dmx_rx
+    channel: 14
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 15"
+    dmx_id: dmx_rx
+    channel: 15
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 16"
+    dmx_id: dmx_rx
+    channel: 16
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 17"
+    dmx_id: dmx_rx
+    channel: 17
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 18"
+    dmx_id: dmx_rx
+    channel: 18
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 19"
+    dmx_id: dmx_rx
+    channel: 19
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 20"
+    dmx_id: dmx_rx
+    channel: 20
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 21"
+    dmx_id: dmx_rx
+    channel: 21
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 22"
+    dmx_id: dmx_rx
+    channel: 22
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 23"
+    dmx_id: dmx_rx
+    channel: 23
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 24"
+    dmx_id: dmx_rx
+    channel: 24
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 25"
+    dmx_id: dmx_rx
+    channel: 25
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 26"
+    dmx_id: dmx_rx
+    channel: 26
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 27"
+    dmx_id: dmx_rx
+    channel: 27
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 28"
+    dmx_id: dmx_rx
+    channel: 28
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 29"
+    dmx_id: dmx_rx
+    channel: 29
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 30"
+    dmx_id: dmx_rx
+    channel: 30
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 31"
+    dmx_id: dmx_rx
+    channel: 31
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 32"
+    dmx_id: dmx_rx
+    channel: 32
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 33"
+    dmx_id: dmx_rx
+    channel: 33
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 34"
+    dmx_id: dmx_rx
+    channel: 34
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 35"
+    dmx_id: dmx_rx
+    channel: 35
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 36"
+    dmx_id: dmx_rx
+    channel: 36
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 37"
+    dmx_id: dmx_rx
+    channel: 37
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 38"
+    dmx_id: dmx_rx
+    channel: 38
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 39"
+    dmx_id: dmx_rx
+    channel: 39
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 40"
+    dmx_id: dmx_rx
+    channel: 40
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 41"
+    dmx_id: dmx_rx
+    channel: 41
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 42"
+    dmx_id: dmx_rx
+    channel: 42
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 43"
+    dmx_id: dmx_rx
+    channel: 43
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 44"
+    dmx_id: dmx_rx
+    channel: 44
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 45"
+    dmx_id: dmx_rx
+    channel: 45
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 46"
+    dmx_id: dmx_rx
+    channel: 46
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 47"
+    dmx_id: dmx_rx
+    channel: 47
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 48"
+    dmx_id: dmx_rx
+    channel: 48
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 49"
+    dmx_id: dmx_rx
+    channel: 49
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 50"
+    dmx_id: dmx_rx
+    channel: 50
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 51"
+    dmx_id: dmx_rx
+    channel: 51
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 52"
+    dmx_id: dmx_rx
+    channel: 52
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 53"
+    dmx_id: dmx_rx
+    channel: 53
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 54"
+    dmx_id: dmx_rx
+    channel: 54
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 55"
+    dmx_id: dmx_rx
+    channel: 55
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 56"
+    dmx_id: dmx_rx
+    channel: 56
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 57"
+    dmx_id: dmx_rx
+    channel: 57
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 58"
+    dmx_id: dmx_rx
+    channel: 58
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 59"
+    dmx_id: dmx_rx
+    channel: 59
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 60"
+    dmx_id: dmx_rx
+    channel: 60
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 61"
+    dmx_id: dmx_rx
+    channel: 61
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 62"
+    dmx_id: dmx_rx
+    channel: 62
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 63"
+    dmx_id: dmx_rx
+    channel: 63
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 64"
+    dmx_id: dmx_rx
+    channel: 64
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 65"
+    dmx_id: dmx_rx
+    channel: 65
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 66"
+    dmx_id: dmx_rx
+    channel: 66
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 67"
+    dmx_id: dmx_rx
+    channel: 67
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 68"
+    dmx_id: dmx_rx
+    channel: 68
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 69"
+    dmx_id: dmx_rx
+    channel: 69
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 70"
+    dmx_id: dmx_rx
+    channel: 70
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 71"
+    dmx_id: dmx_rx
+    channel: 71
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 72"
+    dmx_id: dmx_rx
+    channel: 72
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 73"
+    dmx_id: dmx_rx
+    channel: 73
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 74"
+    dmx_id: dmx_rx
+    channel: 74
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 75"
+    dmx_id: dmx_rx
+    channel: 75
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 76"
+    dmx_id: dmx_rx
+    channel: 76
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 77"
+    dmx_id: dmx_rx
+    channel: 77
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 78"
+    dmx_id: dmx_rx
+    channel: 78
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 79"
+    dmx_id: dmx_rx
+    channel: 79
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 80"
+    dmx_id: dmx_rx
+    channel: 80
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 81"
+    dmx_id: dmx_rx
+    channel: 81
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 82"
+    dmx_id: dmx_rx
+    channel: 82
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 83"
+    dmx_id: dmx_rx
+    channel: 83
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 84"
+    dmx_id: dmx_rx
+    channel: 84
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 85"
+    dmx_id: dmx_rx
+    channel: 85
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 86"
+    dmx_id: dmx_rx
+    channel: 86
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 87"
+    dmx_id: dmx_rx
+    channel: 87
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 88"
+    dmx_id: dmx_rx
+    channel: 88
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 89"
+    dmx_id: dmx_rx
+    channel: 89
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 90"
+    dmx_id: dmx_rx
+    channel: 90
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 91"
+    dmx_id: dmx_rx
+    channel: 91
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 92"
+    dmx_id: dmx_rx
+    channel: 92
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 93"
+    dmx_id: dmx_rx
+    channel: 93
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 94"
+    dmx_id: dmx_rx
+    channel: 94
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 95"
+    dmx_id: dmx_rx
+    channel: 95
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 96"
+    dmx_id: dmx_rx
+    channel: 96
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 97"
+    dmx_id: dmx_rx
+    channel: 97
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 98"
+    dmx_id: dmx_rx
+    channel: 98
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 99"
+    dmx_id: dmx_rx
+    channel: 99
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 100"
+    dmx_id: dmx_rx
+    channel: 100
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 101"
+    dmx_id: dmx_rx
+    channel_id: address_101
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 102"
+    dmx_id: dmx_rx
+    channel_id: address_102
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 103"
+    dmx_id: dmx_rx
+    channel_id: address_103
+    filters:
+      - throttle: 2s
+  - platform: dmx
+    name: "Channel 104"
+    dmx_id: dmx_rx
+    channel_id: address_104
+    filters:
+      - throttle: 2s
