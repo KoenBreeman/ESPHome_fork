@@ -1966,6 +1966,44 @@ jobs:
             --target-json ./memory-analysis/memory-analysis-target.json \
             --pr-json ./memory-analysis/memory-analysis-pr.json
 
+  dmx-22m-ab:
+    name: DMX Fix22M compile-only (${{ matrix.variant }})
+    if: github.repository == 'KoenBreeman/ESPHome_fork' && github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    runs-on: ubuntu-24.04
+    needs: common
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Python
+        uses: ./.github/actions/restore-python
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+          cache-key: ${{ needs.common.outputs.cache-key }}
+      - name: Compile isolated candidate
+        env:
+          AB_VARIANT: ${{ matrix.variant }}
+        run: |
+          . venv/bin/activate
+          python .github/dmx-22m-ab/build.py
+      - name: Preserve compile-only results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dmx-22m-compile-only-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/dmx-22m-results/*.log
+            ${{ runner.temp }}/dmx-22m-results/*.txt
+            ${{ runner.temp }}/dmx-22m-results/ab.yaml
+            ${{ runner.temp }}/dmx-22m-results/firmware/
+          if-no-files-found: warn
+          retention-days: 7
+
   ci-status:
     name: CI Status
     runs-on: ubuntu-24.04
