@@ -1568,6 +1568,10 @@ jobs:
             # Only the chip this leg builds; CI otherwise installs every toolchain
             $env:ESPHOME_IDF_DEFAULT_TARGETS = "${{ matrix.idf_target }}"
           }
+          if ("${{ matrix.toolchain }}" -eq "sdk-nrf") {
+            # Keep Zephyr dependency file paths within the Windows path limit.
+            $env:ESPHOME_BUILD_PATH = 'D:\b'
+          }
           $arguments = "script/test_build_components.py", "-e", "compile", "-t", "${{ matrix.target }}", "-c", "${{ matrix.component }}", "--base-only", "--toolchain", "${{ matrix.toolchain }}", "--fail-on-no-tests"
           $p = Start-Process -FilePath python -ArgumentList $arguments -NoNewWindow -PassThru
           # Reading the handle keeps ExitCode available after the process exits
