@@ -182,7 +182,7 @@ class DMXComponent : public Component {
  protected:
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   friend class DMXChannelNumber;
-  void set_dynamic_channel_(DMXChannelNumber &number, uint16_t channel);
+  void set_dynamic_channel_(DMXChannelNumber &number, uint16_t address);
 #endif
 #ifdef USE_SENSOR
   void publish_inputs_(const std::bitset<513> &updated_channels);
