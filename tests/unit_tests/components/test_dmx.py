@@ -162,3 +162,49 @@ async def test_tx_number_initial_states_use_their_channels() -> None:
         "hub->set_tx_number_publisher(esphome__hub__tx_number_fn);"
         in CORE.cpp_main_section
     )
+
+
+@pytest.mark.parametrize(
+    ("selection", "valid"),
+    [
+        ({"channel": 1}, True),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 512}}, True),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 0}}, False),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 513}}, False),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 1.5}}, False),
+        ({"channel": 1, "dynamic_channel": {"name": "RX address"}}, False),
+        ({}, False),
+        ({"channel_id": "external_number"}, False),
+    ],
+)
+def test_rx_channel_selection(tmp_path: Path, selection: dict, valid: bool) -> None:
+    result = _validate(
+        tmp_path, {"rdm": False}, sensor=[{"platform": "dmx", "name": "RX"} | selection]
+    )
+    assert bool(result.errors) is not valid
+
+
+def test_dynamic_number_can_be_used_by_local_automation(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"rdm": False},
+        sensor=[
+            {
+                "platform": "dmx",
+                "name": "DMX value",
+                "dynamic_channel": {
+                    "name": "RX address",
+                    "id": "rx_address",
+                    "initial_value": 17,
+                    "restore_value": True,
+                    "on_value": [{"then": [{"logger.log": "Address changed"}]}],
+                },
+            }
+        ],
+        esphome={
+            "name": "test-dmx",
+            "on_boot": [{"then": [{"number.set": {"id": "rx_address", "value": 512}}]}],
+        },
+        logger={},
+    )
+    assert not result.errors

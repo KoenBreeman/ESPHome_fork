@@ -62,8 +62,31 @@ struct StaticChannelSensor {
 #endif
 
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
+class DMXComponent;
+
+class DMXChannelNumber final : public number::Number {
+ public:
+  DMXChannelNumber(DMXComponent *parent, uint16_t initial_channel, bool restore)
+      : parent_(parent), channel_(initial_channel), restore_(restore) {}
+  uint16_t channel() const { return this->channel_; }
+
+ protected:
+  friend class DMXComponent;
+  void control(float value) override;
+  void restore_channel_();
+  void apply_channel_(uint16_t channel);
+
+  DMXComponent *parent_;
+  ESPPreferenceObject preference_{};
+  uint16_t channel_;
+#ifdef ESPHOME_DMX_HAS_RDM
+  uint16_t rdm_index_{0};
+#endif
+  bool restore_;
+};
+
 struct DynamicChannelSensor {
-  number::Number *channel_number;
+  DMXChannelNumber *channel_number;
   sensor::Sensor *sensor;
   uint16_t last_channel{0};
 };
@@ -81,12 +104,7 @@ struct RdmChannel {
   uint16_t sub_device{0};
   uint16_t rdm_registration_flags{0};
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
-  number::Number *number_entity{nullptr};
-  uint16_t last_number_address{0};
-  uint16_t previous_rdm_address{0};
-  bool number_state_initialized{false};
-  bool rdm_confirmation_pending{false};
-  uint32_t rdm_confirmation_started{0};
+  DMXChannelNumber *number_entity{nullptr};
 #endif
 #ifdef USE_SENSOR
   sensor::Sensor *sensor_entity{nullptr};
@@ -144,22 +162,14 @@ class DMXComponent : public Component {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   SLOT_LIST_REQUIRES(DMX_DYNAMIC_SENSOR_COUNT)
 
-  void register_dynamic_channel_sensor(number::Number *channel_number, sensor::Sensor *sens) {
+  void register_dynamic_channel_sensor(DMXChannelNumber *channel_number, sensor::Sensor *sens) {
     this->dynamic_sensors_.push_back({channel_number, sens});
-
 #ifdef ESPHOME_DMX_HAS_RDM
+    channel_number->rdm_index_ = this->rdm_channels_.size();
     RdmChannel binding{};
     binding.type = RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC;
     binding.number_entity = channel_number;
     binding.sensor_entity = sens;
-
-    if (channel_number != nullptr && channel_number->has_state()) {
-      const float state = channel_number->state;
-      if (std::isfinite(state) && state >= 1.0f && state <= 512.0f && std::floor(state) == state) {
-        binding.dmx_address = static_cast<uint16_t>(state);
-      }
-    }
-
     this->rdm_channels_.push_back(binding);
 #endif
   }
@@ -170,6 +180,10 @@ class DMXComponent : public Component {
 #endif
 
  protected:
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+  friend class DMXChannelNumber;
+  void set_dynamic_channel_(DMXChannelNumber &number, uint16_t channel);
+#endif
 #ifdef USE_SENSOR
   void publish_inputs_(const std::bitset<513> &updated_channels);
 #endif
@@ -177,7 +191,7 @@ class DMXComponent : public Component {
 #ifdef ESPHOME_DMX_HAS_RDM
   bool setup_rdm_();
   void register_rdm_channels_();
-  void sync_rdm_numbers_(bool rdm_updated);
+  void apply_rdm_channels_();
 #endif
 
   static void rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken);
@@ -228,7 +242,7 @@ class DMXComponent : public Component {
   bool rx_packet_error_logged_{false};
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   // Number state changes request a loop pass even without a new DMX frame.
-  std::atomic_bool rx_selection_pending_{false};
+  bool rx_selection_pending_{false};
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM

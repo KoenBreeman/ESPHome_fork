@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #ifdef USE_ESP32
 #include "driver/uart.h"
@@ -45,38 +46,6 @@ static constexpr uint16_t RDM_REGISTRATION_ROOT_PARAMETER_ADD_ERROR_LOGGED = 1U 
 static constexpr uint16_t RDM_REGISTRATION_ROOT_DEFINITION_ERROR_LOGGED = 1U << 9;
 static constexpr uint16_t RDM_REGISTRATION_SUBDEVICE_SUPPORTED_ADD_ERROR_LOGGED = 1U << 10;
 static constexpr uint16_t RDM_REGISTRATION_SUBDEVICE_SUPPORTED_DEFINE_ERROR_LOGGED = 1U << 11;
-
-#if defined(USE_SENSOR) && defined(USE_NUMBER)
-struct RdmAddressRange {
-  uint16_t min;
-  uint16_t max;
-};
-
-// Get the valid integer DMX address range supported by a Number entity.
-static bool get_number_address_range(const number::Number *number_entity, RdmAddressRange &range) {
-  if (number_entity == nullptr) {
-    return false;
-  }
-
-  const float min_value = number_entity->traits.get_min_value();
-  const float max_value = number_entity->traits.get_max_value();
-
-  if (!std::isfinite(min_value) || !std::isfinite(max_value)) {
-    return false;
-  }
-
-  const float min_address = std::max(1.0f, std::ceil(min_value));
-  const float max_address = std::min(512.0f, std::floor(max_value));
-
-  if (min_address > max_address) {
-    return false;
-  }
-
-  range.min = static_cast<uint16_t>(min_address);
-  range.max = static_cast<uint16_t>(max_address);
-  return true;
-}
-#endif
 
 static bool is_channel_pid(rdm_pid_t pid) {
   return pid >= RDM_CHANNEL_PID_BASE && pid < RDM_CHANNEL_PID_BASE + RDM_MAX_CHANNELS;
@@ -256,30 +225,11 @@ bool DMXComponent::setup_rdm_() {
   for (size_t i = 0; i < count; i++) {
     const auto &channel = this->rdm_channels_[i];
 
-    uint16_t min_value = 1;
-    uint16_t max_value = 512;
-    uint16_t default_value = 1;
-
-#if defined(USE_SENSOR) && defined(USE_NUMBER)
-    if (channel.type == RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC) {
-      RdmAddressRange range{};
-
-      if (get_number_address_range(channel.number_entity, range)) {
-        min_value = range.min;
-        max_value = range.max;
-        default_value = std::clamp(channel.dmx_address, min_value, max_value);
-      }
-    }
-#endif
-
     this->rdm_definitions_.push_back(
-        make_channel_definition(channel.type, this->rdm_descriptions_[i].data(), min_value, max_value, default_value));
+        make_channel_definition(channel.type, this->rdm_descriptions_[i].data(), 1, 512, channel.dmx_address));
   }
 
   this->register_rdm_channels_();
-
-  // Synchronize any Number states that became available during setup.
-  this->sync_rdm_numbers_(false);
 
   if (count == 0) {
     ESP_LOGD(TAG, "RDM enabled; no RX sensor channels registered");
@@ -298,22 +248,10 @@ void DMXComponent::register_rdm_channels_() {
       continue;
     }
 
-    if (channel.dmx_address < 1 || channel.dmx_address > 512) {
-      channel.dmx_address = 1;
-    }
-
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
-    if (channel.type == RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC) {
-      RdmAddressRange range{};
-      if (!get_number_address_range(channel.number_entity, range)) {
-        continue;
-      }
-
-      channel.dmx_address = std::clamp(channel.dmx_address, range.min, range.max);
-      auto &definition = this->rdm_definitions_[i];
-      definition.min_value = range.min;
-      definition.max_value = range.max;
-      definition.default_value = channel.dmx_address;
+    if (channel.number_entity != nullptr && (channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADDED) == 0) {
+      channel.dmx_address = channel.number_entity->channel();
+      this->rdm_definitions_[i].default_value = channel.dmx_address;
     }
 #endif
 
@@ -515,120 +453,84 @@ void DMXComponent::rdm_task(void *arg) {
 
 #ifdef ESPHOME_DMX_HAS_RDM
 
-void DMXComponent::sync_rdm_numbers_(bool rdm_updated) {
+void DMXComponent::apply_rdm_channels_() {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
-  const size_t count = this->rdm_channels_.size() > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : this->rdm_channels_.size();
-
-  for (size_t i = 0; i < count; i++) {
-    auto &channel = this->rdm_channels_[i];
-
-    if (channel.type != RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC || channel.number_entity == nullptr) {
+  for (const auto &sensor : this->dynamic_sensors_) {
+    auto &number = *sensor.channel_number;
+    const size_t index = number.rdm_index_;
+    if (index >= RDM_MAX_CHANNELS)
       continue;
-    }
-    if ((channel.rdm_registration_flags & RDM_REGISTRATION_DEFINITION_REGISTERED) == 0) {
+
+    const auto &channel = this->rdm_channels_[index];
+    if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADDED) == 0)
       continue;
-    }
-
-    RdmAddressRange range{};
-    if (!get_number_address_range(channel.number_entity, range)) {
-      continue;
-    }
-
-    const rdm_pid_t pid = static_cast<rdm_pid_t>(RDM_CHANNEL_PID_BASE + i);
-
-    const float state = channel.number_entity->state;
-    const bool number_state_valid = channel.number_entity->has_state() && std::isfinite(state) && state >= range.min &&
-                                    state <= range.max && std::floor(state) == state;
-    uint16_t address = number_state_valid ? static_cast<uint16_t>(state) : 0;
-
-    // The responder task signals rdm_update_pending_ for every handled request.
-    // Unchanged Number states need no driver read or mutex acquisition. Always
-    // process an outstanding RDM confirmation, including its timeout/rollback.
-    if (!rdm_updated && !channel.rdm_confirmation_pending &&
-        (!number_state_valid || (channel.number_state_initialized && channel.last_number_address == address &&
-                                 channel.dmx_address == address))) {
-      continue;
-    }
 
     if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE) {
-      if (rdm_updated)
-        this->rdm_update_pending_.store(true, std::memory_order_release);
+      this->rdm_update_pending_.store(true, std::memory_order_release);
       return;
     }
-    uint16_t rdm_address = 0;
-    if (dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &rdm_address, sizeof(rdm_address)) !=
-        sizeof(rdm_address)) {
-      xSemaphoreGive(this->rdm_mutex_);
-      if (rdm_updated)
-        this->rdm_update_pending_.store(true, std::memory_order_release);
-      continue;
-    }
-
-    // Number publications carry no request identity. Keep at most one RDM
-    // NumberCall awaiting confirmation, leaving the newest SET in the driver.
-    // After timeout, a late publication is indistinguishable from a local edit.
-    const bool awaiting_confirmation = channel.rdm_confirmation_pending;
-    const bool confirmed = awaiting_confirmation && number_state_valid && address == channel.dmx_address;
-    const uint32_t now = App.get_loop_component_start_time();
-    const bool timed_out = awaiting_confirmation && !confirmed && now - channel.rdm_confirmation_started >= 2000;
-    if (awaiting_confirmation && !confirmed && !timed_out) {
-      xSemaphoreGive(this->rdm_mutex_);
-      continue;
-    }
-
-    if (rdm_address != channel.dmx_address && rdm_address >= range.min && rdm_address <= range.max) {
-      if (!awaiting_confirmation || confirmed)
-        channel.previous_rdm_address = channel.dmx_address;
-      channel.dmx_address = rdm_address;
-      channel.rdm_confirmation_pending = !number_state_valid || address != rdm_address;
-      channel.rdm_confirmation_started = now;
-      xSemaphoreGive(this->rdm_mutex_);
-      // Number callbacks can run automations. Never invoke them under the RDM mutex.
-      if (channel.rdm_confirmation_pending)
-        channel.number_entity->make_call().set_value(rdm_address).perform();
-      continue;
-    }
-
-    if (confirmed)
-      channel.rdm_confirmation_pending = false;
-    if (timed_out && !number_state_valid)
-      address = channel.previous_rdm_address;
-
-    if (!number_state_valid && address == 0) {
-      xSemaphoreGive(this->rdm_mutex_);
-      continue;
-    }
-
-    const bool number_state_changed = !channel.number_state_initialized || channel.last_number_address != address;
-    if (!timed_out && !number_state_changed && rdm_address == address) {
-      // No Number state change and no pending confirmation to process.
-      xSemaphoreGive(this->rdm_mutex_);
-      continue;
-    }
-
-    // Only commit Number state after the RDM value matches or its write succeeds.
-    if (rdm_address != address &&
-        dmx_parameter_set(this->dmx_port_, channel.sub_device, pid, &address, sizeof(address)) != sizeof(address)) {
-      xSemaphoreGive(this->rdm_mutex_);
-      continue;
-    }
-
-    if (timed_out) {
-      ESP_LOGW(TAG, "RDM: Number did not confirm channel %u within 2 seconds", channel.dmx_address);
-      channel.rdm_confirmation_pending = false;
-    }
-    channel.dmx_address = address;
-    if (number_state_valid) {
-      channel.number_state_initialized = true;
-      channel.last_number_address = address;
-    }
+    uint16_t address = 0;
+    const auto size = dmx_parameter_copy(this->dmx_port_, channel.sub_device, RDM_CHANNEL_PID_BASE + index, &address,
+                                         sizeof(address));
     xSemaphoreGive(this->rdm_mutex_);
+    if (size != sizeof(address)) {
+      this->rdm_update_pending_.store(true, std::memory_order_release);
+      continue;
+    }
+    if (address >= 1 && address <= 512 && address != number.channel()) {
+      number.apply_channel_(address);
+    }
   }
-#else
-  (void) rdm_updated;
-#endif  // USE_SENSOR && USE_NUMBER
+#endif
 }
 #endif  // ESPHOME_DMX_HAS_RDM
+
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+void DMXChannelNumber::restore_channel_() {
+  if (!this->restore_)
+    return;
+  this->preference_ = this->make_entity_preference<uint16_t>();
+  uint16_t stored;
+  if (this->preference_.load(&stored) && stored >= 1 && stored <= 512)
+    this->channel_ = stored;
+}
+
+void DMXChannelNumber::apply_channel_(uint16_t channel) {
+  this->channel_ = channel;
+  if (this->restore_)
+    this->preference_.save(&channel);
+  this->parent_->rx_selection_pending_ = true;
+  App.wake_loop_threadsafe();
+  this->publish_state(channel);
+}
+
+void DMXChannelNumber::control(float value) {
+  if (std::isfinite(value) && value >= 1 && value <= 512 && std::floor(value) == value)
+    this->parent_->set_dynamic_channel_(*this, static_cast<uint16_t>(value));
+}
+
+void DMXComponent::set_dynamic_channel_(DMXChannelNumber &number, uint16_t address) {
+#ifdef ESPHOME_DMX_HAS_RDM
+  const size_t index = number.rdm_index_;
+  if (this->rdm_mutex_ != nullptr && index < RDM_MAX_CHANNELS) {
+    const auto &channel = this->rdm_channels_[index];
+    if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADDED) != 0) {
+      // The responder holds the mutex only while handling one request.
+      if (xSemaphoreTake(this->rdm_mutex_, portMAX_DELAY) != pdTRUE)
+        return;
+      const auto size = dmx_parameter_set(this->dmx_port_, channel.sub_device, RDM_CHANNEL_PID_BASE + index, &address,
+                                          sizeof(address));
+      xSemaphoreGive(this->rdm_mutex_);
+      if (size != sizeof(address)) {
+        ESP_LOGW(TAG, "Unable to update RDM channel %u", address);
+        return;
+      }
+    }
+  }
+#endif
+  number.apply_channel_(address);
+}
+#endif
 
 void DMXComponent::setup() {
   this->dmx_port_ = static_cast<dmx_port_t>(this->uart_num_);
@@ -648,6 +550,11 @@ void DMXComponent::setup() {
     this->mark_failed();
     return;
   }
+#endif
+
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+  for (const auto &sensor : this->dynamic_sensors_)
+    sensor.channel_number->restore_channel_();
 #endif
 
   dmx_config_t config = DMX_CONFIG_DEFAULT;
@@ -711,13 +618,9 @@ void DMXComponent::setup() {
     }
 #endif
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
-    for (auto &ds : this->dynamic_sensors_) {
-      if (ds.channel_number != nullptr) {
-        ds.channel_number->add_on_state_callback([this](float) {
-          this->rx_selection_pending_.store(true, std::memory_order_release);
-          App.wake_loop_threadsafe();
-        });
-      }
+    for (const auto &sensor : this->dynamic_sensors_) {
+      if (!sensor.channel_number->has_state())
+        sensor.channel_number->publish_state(sensor.channel_number->channel());
     }
 #endif
     // No failure-prone resource allocation follows callback registration.
@@ -753,7 +656,8 @@ void DMXComponent::loop() {
         xSemaphoreGive(this->rdm_mutex_);
       }
 
-      this->sync_rdm_numbers_(this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel));
+      if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel))
+        this->apply_rdm_channels_();
     }
 #endif
 
@@ -773,7 +677,7 @@ void DMXComponent::loop() {
 #ifdef USE_SENSOR
     bool publish = new_frame;
 #ifdef USE_NUMBER
-    const bool selection_changed = this->rx_selection_pending_.exchange(false, std::memory_order_acq_rel);
+    const bool selection_changed = std::exchange(this->rx_selection_pending_, false);
     // Re-evaluate the selected channel from the existing snapshot, without
     // republishing static channels or clearing a DMX-loss indication.
     publish |= selection_changed && !this->rx_timeout_triggered_ && this->received_channels_.any();
@@ -819,27 +723,7 @@ void DMXComponent::publish_inputs_(const std::bitset<513> &updated_channels) {
       }
     };
 
-    if (ds.channel_number == nullptr || !ds.channel_number->has_state()) {
-      ds.last_channel = 0;
-      no_channel();
-      continue;
-    }
-
-    const float channel_value = ds.channel_number->state;
-
-    if (!std::isfinite(channel_value) || channel_value < 1.0f || channel_value > 512.0f) {
-      ds.last_channel = 0;
-      no_channel();
-      continue;
-    }
-
-    const uint16_t channel = static_cast<uint16_t>(channel_value);
-
-    if (static_cast<float>(channel) != channel_value) {
-      ds.last_channel = 0;
-      no_channel();
-      continue;
-    }
+    const uint16_t channel = ds.channel_number->channel();
 
     // Detect a change in the selected channel.
     if (channel != ds.last_channel) {
