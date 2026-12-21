@@ -45,11 +45,6 @@ static constexpr size_t TEST_DYNAMIC_SENSOR_COUNT = 1;
 
 namespace esphome::dmx::testing {
 
-class TestNumber : public number::Number {
- protected:
-  void control(float value) override { this->publish_state(value); }
-};
-
 class RelayAction : public Action<float> {
  public:
   bool state{false};
@@ -92,6 +87,7 @@ class DMXHost : public ::testing::Test {
     ASSERT_EQ(internal::g_wake_socket_fd, -1) << "DMX host tests require an uninitialized wake socket";
     dmx_test::parameters.clear();
     dmx_test::parameter_writes = 0;
+    dmx_test::fail_parameter_write = false;
     dmx_test::request_address = 0;
     dmx_test::frames.clear();
     dmx_test::snapshot.clear();
@@ -244,16 +240,58 @@ TEST_F(DMXHost, SelectionChangeUsesCachedChannelWithoutFrame) {
   DMXComponent component;
   component.set_rdm_enabled(false);
   sensor::Sensor selected;
-  TestNumber number;
-  number.publish_state(1);
+  DMXChannelNumber number(&component, 1, false);
+  number.traits.set_min_value(1);
+  number.traits.set_max_value(512);
+  number.traits.set_step(1);
   component.register_dynamic_channel_sensor(&number, &selected);
   component.setup();
   this->frame({10, 20});
   this->tick(component, millis());
   EXPECT_FLOAT_EQ(selected.state, 10);
-  number.publish_state(2);
+  number.make_call().set_value(2).perform();
   this->tick(component, millis());
   EXPECT_FLOAT_EQ(selected.state, 20);
+}
+
+TEST_F(DMXHost, DynamicChannelRestoresOnlyWhenEnabled) {
+  struct PreferenceScope {
+    host::HostPreferences preferences;
+    ESPPreferences *previous_global{global_preferences};
+    host::HostPreferences *previous_host{host::host_preferences};
+
+    PreferenceScope() {
+      global_preferences = &this->preferences;
+      host::host_preferences = &this->preferences;
+    }
+    ~PreferenceScope() {
+      global_preferences = this->previous_global;
+      host::host_preferences = this->previous_host;
+    }
+  } preferences;
+
+  DMXComponent first;
+  first.set_rdm_enabled(false);
+  DMXChannelNumber first_number(&first, 17, true);
+  first_number.traits.set_min_value(1);
+  first_number.traits.set_max_value(512);
+  first_number.traits.set_step(1);
+  sensor::Sensor first_sensor;
+  first.register_dynamic_channel_sensor(&first_number, &first_sensor);
+  first.setup();
+  EXPECT_EQ(first_number.state, 17);
+  first_number.make_call().set_value(512).perform();
+  EXPECT_EQ(first_number.state, 512);
+
+  for (const bool restore : {false, true}) {
+    DMXComponent restarted;
+    restarted.set_rdm_enabled(false);
+    DMXChannelNumber restored_number(&restarted, 17, restore);
+    sensor::Sensor restored_sensor;
+    restarted.register_dynamic_channel_sensor(&restored_number, &restored_sensor);
+    restarted.setup();
+    EXPECT_EQ(restored_number.state, restore ? 512 : 17);
+  }
 }
 
 TEST_F(DMXHost, RegisteredCallbackWakesHostAndCanBeRemoved) {
@@ -297,6 +335,8 @@ class RdmTestComponent : public DMXComponent {
   size_t controller_set(uint16_t address) {
     const rdm_header_t header{1, 0x8001, sizeof(address)};
     const auto *definition = rdm_definition_get(1, header.sub_device, header.pid);
+    if (definition->set.handler == nullptr)
+      return 0;
     dmx_test::request_address = address;
     if (xSemaphoreTake(this->rdm_mutex_, 0) != DMX_TEST_RTOS_SUCCESS)
       return 0;
@@ -309,25 +349,13 @@ class RdmTestComponent : public DMXComponent {
   uint16_t controller_address() const { return dmx_test::parameters.at({1, 0x8001}).value; }
 };
 
-class DelayedNumber : public number::Number {
- public:
-  std::vector<float> calls;
-
- protected:
-  void control(float value) override {
-    EXPECT_FALSE(test_rdm_mutex);
-    this->calls.push_back(value);
-  }
-};
-
 TEST_F(DMXHost, RdmAndNumberSelectRealSlotsWithoutAnotherFrame) {
   RdmTestComponent component;
-  TestNumber number;
+  DMXChannelNumber number(&component, 1, false);
   sensor::Sensor sensor;
   number.traits.set_min_value(1);
-  number.traits.set_max_value(3);
+  number.traits.set_max_value(512);
   number.traits.set_step(1);
-  number.publish_state(1);
   component.register_dynamic_channel_sensor(&number, &sensor);
   component.setup();
 
@@ -343,49 +371,66 @@ TEST_F(DMXHost, RdmAndNumberSelectRealSlotsWithoutAnotherFrame) {
   this->tick(component, 102);
   EXPECT_EQ(number.state, 3);
   EXPECT_EQ(sensor.state, 30);
-  EXPECT_EQ(component.controller_set(4), 0);
+  EXPECT_EQ(component.controller_set(513), 0);
   EXPECT_EQ(component.controller_address(), 3);
   const auto writes = dmx_test::parameter_writes;
   this->tick(component, 103);
   EXPECT_EQ(dmx_test::parameter_writes, writes);
 }
 
-TEST_F(DMXHost, PendingNumberConfirmationDoesNotOverwriteNewerRdmSet) {
+TEST_F(DMXHost, LatestSuccessfulChannelChangeWins) {
   RdmTestComponent component;
-  DelayedNumber number;
+  DMXChannelNumber number(&component, 1, false);
   sensor::Sensor sensor;
   number.traits.set_min_value(1);
-  number.traits.set_max_value(4);
+  number.traits.set_max_value(512);
   number.traits.set_step(1);
-  number.publish_state(1);
+  std::vector<float> published;
+  number.add_on_state_callback([&](float state) {
+    EXPECT_FALSE(test_rdm_mutex);
+    published.push_back(state);
+  });
   component.register_dynamic_channel_sensor(&number, &sensor);
   component.setup();
 
   this->frame({10, 20, 30, 40});
   this->tick(component, 100);
   ASSERT_NE(component.controller_set(2), 0);
+  ASSERT_NE(component.controller_set(3), 0);
+  number.make_call().set_value(4).perform();
+  EXPECT_EQ(number.state, 4);
   this->tick(component, 101);
+  EXPECT_EQ(sensor.state, 40);
+  EXPECT_EQ(component.controller_address(), 4);
+
+  ASSERT_NE(component.controller_set(2), 0);
   ASSERT_NE(component.controller_set(3), 0);
   this->tick(component, 102);
-  EXPECT_EQ(number.calls, (std::vector<float>{2}));
-  EXPECT_EQ(sensor.state, 10);
-  EXPECT_EQ(component.controller_address(), 3);
+  EXPECT_EQ(sensor.state, 30);
+  EXPECT_EQ(number.state, 3);
 
-  number.publish_state(2);
+  dmx_test::fail_parameter_write = true;
+  number.make_call().set_value(2).perform();
+  EXPECT_EQ(number.state, 3);
+  EXPECT_EQ(component.controller_address(), 3);
+  dmx_test::fail_parameter_write = false;
+  number.make_call().set_value(2).perform();
   this->tick(component, 103);
-  EXPECT_EQ(number.calls, (std::vector<float>{2, 3}));
-  EXPECT_EQ(component.controller_address(), 3);
-  number.publish_state(3);
-  this->tick(component, 104);
-  EXPECT_EQ(sensor.state, 30);
+  EXPECT_EQ(sensor.state, 20);
+  EXPECT_EQ(component.controller_address(), 2);
+  EXPECT_EQ(published, (std::vector<float>{1, 4, 3, 2}));
+}
 
-  ASSERT_NE(component.controller_set(4), 0);
-  this->tick(component, 105);
-  this->tick(component, 2104);
-  EXPECT_EQ(component.controller_address(), 4);
-  this->tick(component, 2105);
-  EXPECT_EQ(component.controller_address(), 3);
-  EXPECT_EQ(sensor.state, 30);
+TEST_F(DMXHost, StaticRdmChannelIsGetOnly) {
+  RdmTestComponent component;
+  sensor::Sensor sensor;
+  component.register_channel_sensor(17, &sensor);
+  component.setup();
+  const auto *definition = rdm_definition_get(1, 1, 0x8001);
+  ASSERT_NE(definition->get.handler, nullptr);
+  EXPECT_EQ(definition->set.handler, nullptr);
+  EXPECT_EQ(component.controller_set(2), 0);
+  EXPECT_EQ(component.controller_address(), 17);
 }
 
 TEST_F(DMXHost, TransmitRespectsIntervalAndRetriesBusyWithoutLosingChanges) {

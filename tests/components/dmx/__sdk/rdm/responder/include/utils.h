@@ -54,6 +54,7 @@ struct Parameter {
 inline std::map<std::pair<rdm_sub_device_t, rdm_pid_t>, Parameter> parameters;
 inline uint16_t request_address{0};
 inline unsigned parameter_writes{0};
+inline bool fail_parameter_write{false};
 }  // namespace dmx_test
 
 inline bool dmx_parameter_add(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid, int, void *value, size_t size) {
@@ -80,7 +81,7 @@ inline size_t dmx_parameter_copy(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid
   return size;
 }
 inline size_t dmx_parameter_set(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid, const void *value, size_t size) {
-  if (size != sizeof(uint16_t) || dmx_parameter_size(0, sub, pid) != size)
+  if (dmx_test::fail_parameter_write || size != sizeof(uint16_t) || dmx_parameter_size(0, sub, pid) != size)
     return 0;
   std::memcpy(&dmx_test::parameters.at({sub, pid}).value, value, size);
   ++dmx_test::parameter_writes;
