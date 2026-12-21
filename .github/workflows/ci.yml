@@ -2008,6 +2008,41 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  dmx-22o-scale:
+    name: DMX Fix22O compile-only (${{ matrix.count }}, index ${{ matrix.index }})
+    if: github.repository == 'KoenBreeman/ESPHome_fork' && github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    runs-on: ubuntu-24.04
+    needs: common
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        count: [104, 256, 512]
+        index: [disabled, enabled]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Python
+        uses: $/.github/actions/restore-python
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+          cache-key: ${{ needs.common.outputs.cache-key }}
+      - name: Validate and compile isolated scale fixture
+        run: |
+          . venv/bin/activate
+          python .github/dmx-22o-scale/build.py "${{ matrix.count }}" "${{ matrix.index }}"
+      - name: Preserve diagnostics without firmware
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dmx-scale-${{ matrix.count }}-${{ matrix.index }}-compile-only
+          path: |
+            ${{ runner.temp }}/dmx-scale-${{ matrix.count }}-${{ matrix.index }}/*.log
+            ${{ runner.temp }}/dmx-scale-${{ matrix.count }}-${{ matrix.index }}/scale.yaml
+          if-no-files-found: error
+          retention-days: 7
+
   ci-status:
     name: CI Status
     runs-on: ubuntu-24.04
@@ -2041,6 +2076,7 @@ jobs:
       - memory-impact-pr-branch
       - memory-impact-comment
       - dmx-22m-ab
+      - dmx-22o-scale
     if: always()
     steps:
       - name: Check job results
