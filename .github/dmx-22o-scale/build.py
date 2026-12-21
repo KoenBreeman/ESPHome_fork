@@ -58,6 +58,19 @@ def prepare(root: Path, count: int, index: str) -> Path:
     config["esphome"]["name"] = "dmx-scale-test"
     config["external_components"][0]["source"]["path"] = component.parent.as_posix()
     sensors = config["sensor"]
+    # The hashed A/B input belongs to the historical component. Convert just
+    # its four selectors for the current integration branch.
+    selectors = {number["id"]: number for number in config.pop("number")}
+    for sensor in sensors:
+        if selector_id := sensor.pop("channel_id", None):
+            selector = selectors.pop(selector_id)
+            sensor["dynamic_channel"] = {
+                key: selector[key]
+                for key in ("id", "name", "initial_value", "restore_value")
+                if key in selector
+            }
+    if selectors:
+        raise ValueError(f"Unused scale selectors: {list(selectors)}")
     for channel in range(105, count + 1):
         sensors.append({**sensors[0], "name": f"Channel {channel}", "channel": channel})
     path = root / "scale.yaml"

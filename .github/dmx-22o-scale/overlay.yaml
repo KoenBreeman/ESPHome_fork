@@ -1,14 +1,14 @@
 patch: |
   --- a/dmx.cpp
   +++ b/dmx.cpp
-  @@ -16,0 +17 @@
+  @@ -17,0 +18 @@
   +#include "esp_heap_caps.h"
-  @@ -27 +28,3 @@
+  @@ -28 +29,3 @@
   -static constexpr size_t RDM_MAX_CHANNELS = 104;
   +// HARDWARE EXPERIMENT ONLY: never merge this cap or instrumentation upstream.
   +static constexpr size_t RDM_MAX_CHANNELS = 512;
   +static constexpr bool RDM_SCALE_USE_INDEX = true;
-  @@ -80,0 +84,12 @@
+  @@ -49,0 +53,12 @@
   +// Hardware measurement only; called during setup or once after a registration retry.
   +static void log_rdm_scale_heap(const char *phase, size_t count, bool complete) {
   +  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -21,30 +21,34 @@ patch: |
   +           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)));
   +}
   +
-  @@ -228 +243 @@
+  @@ -197 +212 @@
   -  if (!dmx_sub_device_set_index_capacity(this->dmx_port_, count)) {
   +  if (!dmx_sub_device_set_index_capacity(this->dmx_port_, RDM_SCALE_USE_INDEX ? count : 0)) {
-  @@ -703,0 +719 @@
+  @@ -567,0 +583 @@
   +    log_rdm_scale_heap("before_install", count, false);
-  @@ -742,0 +759,2 @@
+  @@ -609,0 +626,2 @@
   +      log_rdm_scale_heap("after_registration", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
   +                         this->rdm_registration_complete_);
-  @@ -750,0 +769,2 @@
+  @@ -620,0 +639,6 @@
+  +#ifdef ESPHOME_DMX_HAS_RDM
+  +    if (this->rdm_enabled_) {
   +      log_rdm_scale_heap("after_task_create", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
   +                         this->rdm_registration_complete_);
-  @@ -793,0 +814,4 @@
+  +    }
+  +#endif
+  @@ -656,0 +681,4 @@
   +        if (this->rdm_registration_complete_) {
   +          log_rdm_scale_heap("registration_retry_complete", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
   +                             true);
   +        }
 hashes:
   esphome/components/dmx/__init__.py: 001126db40e8aa06dca254f3a1e2868952dd68727e9737197450cb43916993f2
-  esphome/components/dmx/dmx.cpp: {enabled: 448ce0d834f55f36ad138b5fa90f0a1e30d92addfc7b25ce27734dea53f13133, disabled: 0675d7aba520f805f4c501023ad18c0b243b4043b4e8934e8e41c0c20ad6b781}
-  esphome/components/dmx/dmx.h: eeb59f50e4715600d6391cacbffbc068b3d2407adaa57efa767e70c2013c08b5
+  esphome/components/dmx/dmx.cpp: {enabled: da3bdf4830f6ff8be7c72b8bde9839d8b27268735d771965464f17a05148aa7a, disabled: 878dbd9f2902b71f83d1c5d3110d2d1c831a31929efe8cca14edf416dfdf0dc2}
+  esphome/components/dmx/dmx.h: 7cf5b7f38dbfe84f4b72ce94e0e04031e76f55f843ed4942dd0c82bcc9f8839f
   esphome/components/dmx/dmx_light.cpp: c2ffb7c8cba2d30c3bcb3518a30d50bb748e99da302c8ce43643ab90c68ac065
   esphome/components/dmx/dmx_light.h: 31c771fab2065efaa7a8419b9e865207d1ab5caac86c309b46f9ee7e38af9a4b
   esphome/components/dmx/light.py: 172a795559112b6193be24b9fc793a1954e73440b46aafb6a6eac0c67158ba9e
   esphome/components/dmx/number.py: b81e14ef190a10f5b3ae73ff437f662e82a5661703426e9436d409309b993b28
   esphome/components/dmx/output.py: c722c1bab85c7a350b16baac71ebd1a9b59c4be713f0473ae6af9779e402f593
-  esphome/components/dmx/sensor.py: f2622aab6665e04863aa1222c4f3d60a915d9cf9232434d9ce6460d57e3dd729
+  esphome/components/dmx/sensor.py: ee95cf647d18cceceec1ba37b36d716960f90235a37d6970bae8280be0a55fd3
   esphome/idf_component.yml: 53791c7f8146df597375c510c80dcee4429d7f4572db2f46607698a9c1f5eaf7
