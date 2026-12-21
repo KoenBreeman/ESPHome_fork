@@ -83,7 +83,6 @@ struct RdmChannel {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   number::Number *number_entity{nullptr};
   uint16_t last_number_address{0};
-  uint16_t pending_rdm_address{0};
   uint16_t previous_rdm_address{0};
   bool number_state_initialized{false};
   bool rdm_confirmation_pending{false};
@@ -178,8 +177,7 @@ class DMXComponent : public Component {
 #ifdef ESPHOME_DMX_HAS_RDM
   bool setup_rdm_();
   void register_rdm_channels_();
-  void sync_rdm_to_numbers_();
-  void sync_numbers_to_rdm_();
+  void sync_rdm_numbers_(bool rdm_updated);
 #endif
 
   static void rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken);

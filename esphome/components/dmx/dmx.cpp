@@ -279,7 +279,7 @@ bool DMXComponent::setup_rdm_() {
   this->register_rdm_channels_();
 
   // Synchronize any Number states that became available during setup.
-  this->sync_numbers_to_rdm_();
+  this->sync_rdm_numbers_(false);
 
   if (count == 0) {
     ESP_LOGD(TAG, "RDM enabled; no RX sensor channels registered");
@@ -515,60 +515,7 @@ void DMXComponent::rdm_task(void *arg) {
 
 #ifdef ESPHOME_DMX_HAS_RDM
 
-void DMXComponent::sync_rdm_to_numbers_() {
-#if defined(USE_SENSOR) && defined(USE_NUMBER)
-  const size_t count = this->rdm_channels_.size() > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : this->rdm_channels_.size();
-
-  for (size_t i = 0; i < count; i++) {
-    auto &channel = this->rdm_channels_[i];
-
-    if (channel.type != RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC || channel.number_entity == nullptr) {
-      continue;
-    }
-    if ((channel.rdm_registration_flags & RDM_REGISTRATION_DEFINITION_REGISTERED) == 0) {
-      continue;
-    }
-
-    RdmAddressRange range{};
-    if (!get_number_address_range(channel.number_entity, range)) {
-      continue;
-    }
-
-    const rdm_pid_t pid = static_cast<rdm_pid_t>(RDM_CHANNEL_PID_BASE + i);
-
-    uint16_t address = 0;
-
-    if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE) {
-      this->rdm_update_pending_.store(true, std::memory_order_release);
-      return;
-    }
-    const size_t copied = dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &address, sizeof(address));
-    xSemaphoreGive(this->rdm_mutex_);
-    if (copied != sizeof(address)) {
-      this->rdm_update_pending_.store(true, std::memory_order_release);
-      continue;
-    }
-
-    // Do not pass an address to NumberCall that its traits do not allow.
-    if (address < range.min || address > range.max || channel.dmx_address == address) {
-      continue;
-    }
-
-    // Remember the requested address until the Number entity confirms it.
-    if (!channel.rdm_confirmation_pending) {
-      channel.previous_rdm_address = channel.dmx_address;
-    }
-    channel.pending_rdm_address = address;
-    channel.rdm_confirmation_pending = true;
-    channel.rdm_confirmation_started = App.get_loop_component_start_time();
-
-    channel.dmx_address = address;
-    channel.number_entity->make_call().set_value(address).perform();
-  }
-#endif
-}
-
-void DMXComponent::sync_numbers_to_rdm_() {
+void DMXComponent::sync_rdm_numbers_(bool rdm_updated) {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   const size_t count = this->rdm_channels_.size() > RDM_MAX_CHANNELS ? RDM_MAX_CHANNELS : this->rdm_channels_.size();
 
@@ -597,44 +544,55 @@ void DMXComponent::sync_numbers_to_rdm_() {
     // The responder task signals rdm_update_pending_ for every handled request.
     // Unchanged Number states need no driver read or mutex acquisition. Always
     // process an outstanding RDM confirmation, including its timeout/rollback.
-    if (!channel.rdm_confirmation_pending &&
+    if (!rdm_updated && !channel.rdm_confirmation_pending &&
         (!number_state_valid || (channel.number_state_initialized && channel.last_number_address == address &&
                                  channel.dmx_address == address))) {
       continue;
     }
 
     if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE) {
+      if (rdm_updated)
+        this->rdm_update_pending_.store(true, std::memory_order_release);
       return;
     }
     uint16_t rdm_address = 0;
     if (dmx_parameter_copy(this->dmx_port_, channel.sub_device, pid, &rdm_address, sizeof(rdm_address)) !=
         sizeof(rdm_address)) {
       xSemaphoreGive(this->rdm_mutex_);
-      continue;
-    }
-    if (rdm_address != channel.dmx_address) {
-      xSemaphoreGive(this->rdm_mutex_);
-      this->rdm_update_pending_.store(true, std::memory_order_release);
+      if (rdm_updated)
+        this->rdm_update_pending_.store(true, std::memory_order_release);
       continue;
     }
 
-    bool confirmation_timed_out = false;
-    // An RDM SET is pending until the Number reports the requested address.
-    // Do not overwrite the pending RDM address with an old or intermediate Number state.
-    if (channel.rdm_confirmation_pending) {
-      if (number_state_valid && address == channel.pending_rdm_address) {
-        // The Number confirmed the RDM address.
-        channel.rdm_confirmation_pending = false;
-      } else if (App.get_loop_component_start_time() - channel.rdm_confirmation_started >= 2000) {
-        confirmation_timed_out = true;
-        if (!number_state_valid) {
-          address = channel.previous_rdm_address;
-        }
-      } else {
-        xSemaphoreGive(this->rdm_mutex_);
-        continue;
-      }
+    // Number publications carry no request identity. Keep at most one RDM
+    // NumberCall awaiting confirmation, leaving the newest SET in the driver.
+    // After timeout, a late publication is indistinguishable from a local edit.
+    const bool awaiting_confirmation = channel.rdm_confirmation_pending;
+    const bool confirmed = awaiting_confirmation && number_state_valid && address == channel.dmx_address;
+    const uint32_t now = App.get_loop_component_start_time();
+    const bool timed_out = awaiting_confirmation && !confirmed && now - channel.rdm_confirmation_started >= 2000;
+    if (awaiting_confirmation && !confirmed && !timed_out) {
+      xSemaphoreGive(this->rdm_mutex_);
+      continue;
     }
+
+    if (rdm_address != channel.dmx_address && rdm_address >= range.min && rdm_address <= range.max) {
+      if (!awaiting_confirmation || confirmed)
+        channel.previous_rdm_address = channel.dmx_address;
+      channel.dmx_address = rdm_address;
+      channel.rdm_confirmation_pending = !number_state_valid || address != rdm_address;
+      channel.rdm_confirmation_started = now;
+      xSemaphoreGive(this->rdm_mutex_);
+      // Number callbacks can run automations. Never invoke them under the RDM mutex.
+      if (channel.rdm_confirmation_pending)
+        channel.number_entity->make_call().set_value(rdm_address).perform();
+      continue;
+    }
+
+    if (confirmed)
+      channel.rdm_confirmation_pending = false;
+    if (timed_out && !number_state_valid)
+      address = channel.previous_rdm_address;
 
     if (!number_state_valid && address == 0) {
       xSemaphoreGive(this->rdm_mutex_);
@@ -642,7 +600,7 @@ void DMXComponent::sync_numbers_to_rdm_() {
     }
 
     const bool number_state_changed = !channel.number_state_initialized || channel.last_number_address != address;
-    if (!confirmation_timed_out && !number_state_changed && rdm_address == address) {
+    if (!timed_out && !number_state_changed && rdm_address == address) {
       // No Number state change and no pending confirmation to process.
       xSemaphoreGive(this->rdm_mutex_);
       continue;
@@ -655,17 +613,19 @@ void DMXComponent::sync_numbers_to_rdm_() {
       continue;
     }
 
-    channel.dmx_address = address;
-    if (confirmation_timed_out) {
-      ESP_LOGW(TAG, "RDM: Number did not confirm channel %u within 2 seconds", channel.pending_rdm_address);
+    if (timed_out) {
+      ESP_LOGW(TAG, "RDM: Number did not confirm channel %u within 2 seconds", channel.dmx_address);
       channel.rdm_confirmation_pending = false;
     }
+    channel.dmx_address = address;
     if (number_state_valid) {
       channel.number_state_initialized = true;
       channel.last_number_address = address;
     }
     xSemaphoreGive(this->rdm_mutex_);
   }
+#else
+  (void) rdm_updated;
 #endif  // USE_SENSOR && USE_NUMBER
 }
 #endif  // ESPHOME_DMX_HAS_RDM
@@ -793,13 +753,7 @@ void DMXComponent::loop() {
         xSemaphoreGive(this->rdm_mutex_);
       }
 
-      // Apply RDM address changes received from the controller before publishing sensors.
-      if (this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel)) {
-        this->sync_rdm_to_numbers_();
-      }
-
-      // Apply changes made through ESPHome Number entities.
-      this->sync_numbers_to_rdm_();
+      this->sync_rdm_numbers_(this->rdm_update_pending_.exchange(false, std::memory_order_acq_rel));
     }
 #endif
 
