@@ -85,6 +85,60 @@ def test_duplicate_channels_across_platforms(tmp_path: Path) -> None:
     )
 
 
+def test_duplicate_channel_reports_only_conflicting_lights(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"mode": "tx"},
+        light=[
+            {
+                "platform": "dmx",
+                "name": name,
+                "dmx_id": "dmx_bus",
+                "type": "dimmer",
+                "first_channel": channel,
+            }
+            for name, channel in [("A", 1), ("B", 5), ("C", 5)]
+        ],
+    )
+    conflicts = [
+        err
+        for err in result.errors
+        if "DMX channel 5 is used more than once" in str(err)
+    ]
+    assert conflicts
+    for err in conflicts:
+        assert "light 'B'" in str(err) and "light 'C'" in str(err)
+        assert "light 'A'" not in str(err)
+        assert err.path[:2] in (["light", 1], ["light", 2])
+
+
+def test_duplicate_number_channel_reports_both_names(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"mode": "tx"},
+        number=[
+            {
+                "platform": "dmx",
+                "dmx_id": "dmx_bus",
+                "channels": [
+                    {"name": "First", "channel": 5},
+                    {"name": "Second", "channel": 5},
+                ],
+            }
+        ],
+    )
+    conflicts = [
+        err
+        for err in result.errors
+        if "DMX channel 5 is used more than once" in str(err)
+    ]
+    assert conflicts
+    for err in conflicts:
+        assert "number 'First'" in str(err)
+        assert "number 'Second'" in str(err)
+        assert "channels" in err.path
+
+
 @pytest.mark.asyncio
 async def test_tx_number_initial_states_use_their_channels() -> None:
     numbers = AsyncMock()
