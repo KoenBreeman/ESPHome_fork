@@ -70,6 +70,10 @@ static_assert(std::is_same_v<decltype(&dmx_driver_install),
 static_assert(std::is_same_v<decltype(&dmx_write), size_t (*)(dmx_port_t, const void *, size_t)>);
 static_assert(std::is_same_v<decltype(&dmx_read), size_t (*)(dmx_port_t, void *, size_t)>);
 static_assert(std::is_same_v<decltype(&dmx_receive_dmx), size_t (*)(dmx_port_t, dmx_packet_t *, size_t, TickType_t)>);
+static_assert(std::is_same_v<decltype(&dmx_receive_dmx_into),
+                             dmx_receive_result_t (*)(dmx_port_t, void *, size_t, int, dmx_packet_t *, TickType_t)>);
+static_assert(std::is_same_v<decltype(&dmx_parameter_try_snapshot),
+                             bool (*)(dmx_port_t, const dmx_parameter_snapshot_item_t *, size_t, uint64_t *)>);
 static_assert(std::is_same_v<decltype(&dmx_driver_delete), bool (*)(dmx_port_t)>);
 static_assert(std::is_same_v<decltype(&dmx_set_pin), bool (*)(dmx_port_t, int, int, int)>);
 static_assert(std::is_same_v<decltype(&dmx_wait_sent), bool (*)(dmx_port_t, TickType_t)>);
@@ -86,6 +90,12 @@ class DMXHost : public ::testing::Test {
     this->previous_wake_ = g_wake_requested.load();
     ASSERT_EQ(internal::g_wake_socket_fd, -1) << "DMX host tests require an uninitialized wake socket";
     dmx_test::parameters.clear();
+    dmx_test::reads = 0;
+    dmx_test::fail_copy = false;
+    dmx_test::fail_receive = false;
+    dmx_test::running = false;
+    dmx_test::fail_start = false;
+    dmx_test::master.clear();
     dmx_test::parameter_writes = 0;
     dmx_test::fail_parameter_write = false;
     dmx_test::request_address = 0;
@@ -332,6 +342,8 @@ TEST_F(DMXHost, QueuedFramesCoalesceAndKeepLongFrameTail) {
 
 class RdmTestComponent : public DMXComponent {
  public:
+  bool sync_pending() const { return this->rdm_update_pending_.load(); }
+  void request_sync() { this->rdm_update_pending_.store(true); }
   size_t controller_set(uint16_t address) {
     const rdm_header_t header{1, 0x8001, sizeof(address)};
     const auto *definition = rdm_definition_get(1, header.sub_device, header.pid);
@@ -457,6 +469,134 @@ TEST_F(DMXHost, TransmitRespectsIntervalAndRetriesBusyWithoutLosingChanges) {
   EXPECT_EQ(dmx_test::sent, 1);
   this->tick(component, 51);
   EXPECT_EQ(dmx_test::sent, 2);
+}
+TEST_F(DMXHost, SnapshotRetriesMutationDuringPublicationAndSkipsUnchangedRequests) {
+  RdmTestComponent component;
+  DMXChannelNumber number(&component, 1, false);
+  sensor::Sensor sensor;
+  component.register_dynamic_channel_sensor(&number, &sensor);
+  component.setup();
+  this->tick(component, 100);
+  const auto reads = dmx_test::reads;
+  component.request_sync();
+  this->tick(component, 101);
+  EXPECT_EQ(dmx_test::reads, reads);
+  number.add_on_state_callback([&](float state) {
+    EXPECT_FALSE(test_rdm_mutex);
+    if (state == 2) {
+      const uint16_t address = 3;
+      EXPECT_EQ(dmx_parameter_set(1, 1, 0x8001, &address, sizeof(address)), sizeof(address));
+    }
+  });
+  ASSERT_NE(component.controller_set(2), 0);
+  dmx_test::fail_copy = true;
+  this->tick(component, 102);
+  EXPECT_EQ(number.channel(), 1);
+  dmx_test::fail_copy = false;
+  this->tick(component, 103);
+  EXPECT_EQ(number.channel(), 2);
+  this->tick(component, 104);
+  EXPECT_EQ(number.channel(), 3);
+}
+
+TEST_F(DMXHost, InvalidSnapshotAddressDoesNotScheduleRetry) {
+  RdmTestComponent component;
+  DMXChannelNumber number(&component, 1, false);
+  sensor::Sensor sensor;
+  component.register_dynamic_channel_sensor(&number, &sensor);
+  component.setup();
+  this->tick(component, 100);
+  for (uint16_t address : {0, 513}) {
+    ASSERT_EQ(dmx_parameter_set(1, 1, 0x8001, &address, sizeof(address)), sizeof(address));
+    component.request_sync();
+    this->tick(component, 101);
+    EXPECT_EQ(number.channel(), 1);
+    EXPECT_FALSE(component.sync_pending());
+    const auto reads = dmx_test::reads;
+    component.request_sync();
+    this->tick(component, 102);
+    EXPECT_EQ(dmx_test::reads, reads);
+  }
+  ASSERT_NE(component.controller_set(2), 0);
+  this->tick(component, 103);
+  EXPECT_EQ(number.channel(), 2);
+}
+
+TEST_F(DMXHost, DirectDrainBudgetAndPrefix512) {
+  DMXComponent component;
+  sensor::Sensor sensor;
+  component.set_rdm_enabled(false);
+  component.register_channel_sensor(512, &sensor);
+  component.setup();
+  unsigned calls = 0;
+  sensor.add_on_raw_state_callback([&](float) { ++calls; });
+  for (int i = 0; i < 4; ++i)
+    dmx_test::frames.push_back({1, 3});
+  std::vector<uint8_t> full(513, 42);
+  full[0] = 0;
+  dmx_test::frames.push_back(full);
+  this->frame({9});
+  this->tick(component, 100);
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(dmx_test::frames.size(), 2);
+  uint8_t bytes[513]{};
+  auto lambda_read = [&]() { return dmx_read(1, bytes, sizeof(bytes)); };
+  EXPECT_EQ(lambda_read(), 2);
+  EXPECT_EQ(bytes[0], 1);
+  EXPECT_EQ(component.get_rx_channel(1), 0);
+  this->tick(component, 101);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(sensor.state, 42);
+  EXPECT_EQ(lambda_read(), 2);
+  EXPECT_EQ(bytes[1], 9);
+  EXPECT_EQ(component.get_rx_channel(512), 42);
+  dmx_test::frames.push_back({1, 55});
+  this->tick(component, 102);
+  EXPECT_EQ(component.get_rx_channel(1), 9);
+  EXPECT_EQ(lambda_read(), 2);
+  EXPECT_EQ(bytes[1], 55);
+  this->frame({});
+  this->tick(component, 102);
+  EXPECT_EQ(lambda_read(), 1);
+  EXPECT_EQ(calls, 1);
+  // Disabled before acquisition has the same contract as an empty poll.
+  this->tick(component, 103);
+  EXPECT_EQ(component.get_rx_channel(512), 42);
+  dmx_test::fail_receive = true;
+  this->tick(component, 104);
+  this->tick(component, 105);
+  EXPECT_EQ(component.get_rx_channel(512), 0);
+  EXPECT_EQ(calls, 1);
+  dmx_test::fail_receive = false;
+  this->frame({7});
+  this->tick(component, 106);
+  EXPECT_EQ(calls, 1);
+  EXPECT_EQ(component.get_rx_channel(1), 7);
+  EXPECT_EQ(component.get_rx_channel(512), 0);
+}
+
+TEST_F(DMXHost, AutonomousFirstFrameBatchAndShutdown) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(true);
+  component.setup();
+  component.set_slot(1, 77);
+  this->tick(component, 24);
+  EXPECT_FALSE(dmx_test::running);
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+  ASSERT_EQ(dmx_test::master.size(), 513);
+  EXPECT_EQ(dmx_test::master[1], 77);
+  const uint8_t rgbw[] = {7, 8, 9, 10};
+  component.set_slots(509, rgbw, sizeof(rgbw));
+  EXPECT_EQ(dmx_test::master.back(), 10);
+  this->tick(component, 1000);
+  EXPECT_EQ(dmx_test::sent, 0);
+  component.on_shutdown();
+  this->tick(component, 1025);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
 }
 }  // namespace esphome::dmx::testing
 #endif

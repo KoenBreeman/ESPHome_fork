@@ -50,6 +50,19 @@ def test_rdm_mode(tmp_path: Path, mode: str, rdm: bool | None, valid: bool) -> N
         )
 
 
+@pytest.mark.parametrize("ms", [1, 10, 22, 23, 25, 1000, 5000])
+def test_autonomous_tx_interval(tmp_path: Path, ms: int) -> None:
+    result = _validate(
+        tmp_path, {"mode": "tx", "autonomous_tx": True, "tx_interval": f"{ms}ms"}
+    )
+    assert not result.errors
+
+
+def test_autonomous_rx_rejected(tmp_path: Path) -> None:
+    result = _validate(tmp_path, {"mode": "rx", "autonomous_tx": True})
+    assert any("Autonomous TX requires TX mode" in str(err) for err in result.errors)
+
+
 @pytest.mark.parametrize(("uart_num", "valid"), [(2, True), (3, False)])
 def test_esp_dmx_uart_limit(tmp_path: Path, uart_num: int, valid: bool) -> None:
     result = _validate(tmp_path, {"uart_num": uart_num})

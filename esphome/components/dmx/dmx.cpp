@@ -273,6 +273,11 @@ void DMXComponent::register_rdm_channels_() {
       }
 
       channel.rdm_registration_flags |= RDM_REGISTRATION_PARAMETER_ADDED;
+#ifdef DMX_HAS_TRY_SNAPSHOT
+      this->applied_version_valid_ = false;
+      this->rdm_update_pending_.store(true, std::memory_order_release);
+      App.wake_loop_threadsafe();
+#endif
     }
 
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADD_ERROR_LOGGED) != 0) {
@@ -385,18 +390,34 @@ void DMXComponent::register_rx_callback_() {
   }
 }
 
-bool DMXComponent::drain_rx_(std::bitset<513> &updated_channels) {
+bool DMXComponent::drain_rx_(uint16_t &updated_prefix) {
   // More than the three pool slots allows a concurrent refill, but bounds
   // work before other ESPHome components get their turn.
   static constexpr unsigned RX_DRAIN_BUDGET = 4;
-  size_t updated_size = 0;
   bool new_frame = false;
   unsigned drained = 0;
   for (; drained < RX_DRAIN_BUDGET; ++drained) {
     dmx_packet_t packet{};
+#ifdef DMX_HAS_RECEIVE_INTO
+    const auto result = dmx_receive_dmx_into(this->dmx_port_, this->rx_data_, DMX_PACKET_SIZE, 0, &packet, 0);
+    if (result == DMX_RX_EMPTY)
+      break;
+    if (result == DMX_RX_FAILED) {
+      // A failed release may follow a copy. Never publish those bytes.
+      this->received_prefix_ = updated_prefix = 0;
+      std::fill_n(this->rx_data_, DMX_PACKET_SIZE, 0);
+      if (!this->rx_packet_error_logged_) {
+        ESP_LOGE(TAG, "DMX receive failed");
+        this->rx_packet_error_logged_ = true;
+      }
+      return false;
+    }
+    const size_t size = packet.size;
+#else
     const size_t size = dmx_receive_dmx(this->dmx_port_, &packet, DMX_PACKET_SIZE, 0);
     if (size == 0)
       break;
+#endif
     if (packet.err != DMX_OK) {
       if (!this->rx_packet_error_logged_) {
         ESP_LOGW(TAG, "DMX error: %d", static_cast<int>(packet.err));
@@ -405,6 +426,10 @@ bool DMXComponent::drain_rx_(std::bitset<513> &updated_channels) {
       continue;
     }
     this->rx_packet_error_logged_ = false;
+#ifdef DMX_HAS_RECEIVE_INTO
+    if (result != DMX_RX_COPIED || size == 0 || size > DMX_PACKET_SIZE)
+      continue;
+#else
     if (packet.sc != 0 || size > DMX_PACKET_SIZE || packet.size != static_cast<int>(size))
       continue;
 
@@ -415,16 +440,15 @@ bool DMXComponent::drain_rx_(std::bitset<513> &updated_channels) {
       ESP_LOGW(TAG, "Incomplete DMX snapshot read");
       continue;
     }
+#endif
     new_frame = true;
     this->last_rx_ms_ = millis();
     this->rx_timeout_triggered_ = false;
-    updated_size = std::max(updated_size, size);
+    updated_prefix = std::max(updated_prefix, static_cast<uint16_t>(size - 1));
   }
   // A short frame following a longer one must not clear the longer frame's
   // trailing slots. Each slot is published at most once per loop batch.
-  for (size_t channel = 1; channel < updated_size; ++channel)
-    updated_channels.set(channel);
-  this->received_channels_ |= updated_channels;
+  this->received_prefix_ = std::max(this->received_prefix_, updated_prefix);
 
   if (drained == RX_DRAIN_BUDGET)
     App.wake_loop_threadsafe();
@@ -455,6 +479,26 @@ void DMXComponent::rdm_task(void *arg) {
 
 void DMXComponent::apply_rdm_channels_() {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
+#ifdef DMX_HAS_TRY_SNAPSHOT
+  auto retry = [this]() {
+    this->rdm_update_pending_.store(true, std::memory_order_release);
+    App.wake_loop_threadsafe();
+  };
+  auto snapshot = [this](const dmx_parameter_snapshot_item_t *item, uint64_t &version) {
+    if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE)
+      return false;
+    const bool ok = dmx_parameter_try_snapshot(this->dmx_port_, item, item ? 1 : 0, &version);
+    xSemaphoreGive(this->rdm_mutex_);
+    return ok;
+  };
+  uint64_t version;
+  if (!snapshot(nullptr, version)) {
+    retry();
+    return;
+  }
+  if (this->applied_version_valid_ && this->applied_version_ == version)
+    return;
+#endif
   for (const auto &sensor : this->dynamic_sensors_) {
     auto &number = *sensor.channel_number;
     const size_t index = number.rdm_index_;
@@ -465,6 +509,16 @@ void DMXComponent::apply_rdm_channels_() {
     if ((channel.rdm_registration_flags & RDM_REGISTRATION_PARAMETER_ADDED) == 0)
       continue;
 
+#ifdef DMX_HAS_TRY_SNAPSHOT
+    uint16_t address = 0;
+    const dmx_parameter_snapshot_item_t item{channel.sub_device, static_cast<rdm_pid_t>(RDM_CHANNEL_PID_BASE + index),
+                                             &address, sizeof(address)};
+    uint64_t observed;
+    if (!snapshot(&item, observed) || observed != version) {
+      retry();
+      return;
+    }
+#else
     if (xSemaphoreTake(this->rdm_mutex_, 0) != pdTRUE) {
       this->rdm_update_pending_.store(true, std::memory_order_release);
       return;
@@ -477,10 +531,21 @@ void DMXComponent::apply_rdm_channels_() {
       this->rdm_update_pending_.store(true, std::memory_order_release);
       continue;
     }
+#endif
     if (address >= 1 && address <= 512 && address != number.channel()) {
       number.apply_channel_(address);
     }
   }
+#ifdef DMX_HAS_TRY_SNAPSHOT
+  // A callback can change a channel already visited. Never cache that newer version.
+  uint64_t after;
+  if (!snapshot(nullptr, after) || after != version) {
+    retry();
+    return;
+  }
+  this->applied_version_ = version;
+  this->applied_version_valid_ = true;
+#endif
 #endif
 }
 #endif  // ESPHOME_DMX_HAS_RDM
@@ -632,6 +697,15 @@ void DMXComponent::setup() {
   // Automatically enable DMX transmission in TX mode.
   if (this->mode_ == DMXMode::DMX_MODE_TX) {
     ESP_LOGI(TAG, "DMX transmitter enabled");
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+    if (this->autonomous_tx_)
+      ota::get_global_ota_callback()->add_global_state_listener(this);
+#elif !defined(DMX_HAS_AUTO_TX) || defined(USE_OTA)
+    if (this->autonomous_tx_) {
+      ESP_LOGW(TAG, "Autonomous TX unavailable on this build, using legacy TX");
+      this->autonomous_tx_ = false;
+    }
+#endif
   }
 
 #ifdef USE_DMX_TX_NUMBER_PUBLISHER
@@ -646,8 +720,8 @@ void DMXComponent::loop() {
   // RX mode: receive DMX.
   if (this->mode_ == DMXMode::DMX_MODE_RX) {
     this->register_rx_callback_();
-    std::bitset<513> updated_channels;
-    bool new_frame = this->drain_rx_(updated_channels);
+    uint16_t updated_prefix = 0;
+    bool new_frame = this->drain_rx_(updated_prefix);
 
 #ifdef ESPHOME_DMX_HAS_RDM
     if (this->rdm_enabled_) {
@@ -667,7 +741,7 @@ void DMXComponent::loop() {
     // handled by the next ISR-triggered loop. No additional polling task.
     if (this->timeout_ms_ > 0 && !this->rx_timeout_triggered_ && !new_frame &&
         millis() - this->last_rx_ms_ >= this->timeout_ms_) {
-      new_frame = this->drain_rx_(updated_channels);
+      new_frame = this->drain_rx_(updated_prefix);
       if (!new_frame) {
         this->rx_timeout_triggered_ = true;
         this->publish_timeout_();
@@ -680,10 +754,10 @@ void DMXComponent::loop() {
     const bool selection_changed = std::exchange(this->rx_selection_pending_, false);
     // Re-evaluate the selected channel from the existing snapshot, without
     // republishing static channels or clearing a DMX-loss indication.
-    publish |= selection_changed && !this->rx_timeout_triggered_ && this->received_channels_.any();
+    publish |= selection_changed && !this->rx_timeout_triggered_ && this->received_prefix_ != 0;
 #endif
     if (publish)
-      this->publish_inputs_(updated_channels);
+      this->publish_inputs_(updated_prefix);
 #endif
 
     return;
@@ -691,14 +765,34 @@ void DMXComponent::loop() {
 
   // TX mode: ESPHome is the DMX controller.
   if (this->mode_ == DMXMode::DMX_MODE_TX) {
+#ifdef DMX_HAS_AUTO_TX
+    if (this->tx_stopping_ || this->auto_running_)
+      return;
+#endif
     if (now - this->last_tx_ms_ >= this->tx_interval_ms_) {
+#ifdef DMX_HAS_AUTO_TX
+      // The first normal send boundary follows setup and output restoration.
+      if (this->autonomous_tx_) {
+        this->auto_running_ =
+            dmx_auto_start(this->dmx_port_, this->tx_data_, DMX_PACKET_SIZE, this->tx_interval_ms_, false);
+        if (this->auto_running_) {
+          dmx_auto_status_t status{};
+          if (dmx_auto_status(this->dmx_port_, &status) && status.clamped) {
+            ESP_LOGW(TAG, "Autonomous TX interval adjusted to %u us", static_cast<unsigned>(status.effective_us));
+          }
+          return;
+        }
+        ESP_LOGW(TAG, "Autonomous TX start failed, using legacy TX");
+        this->autonomous_tx_ = false;
+      }
+#endif
       this->send_universe_();
     }
   }
 }
 
 #ifdef USE_SENSOR
-void DMXComponent::publish_inputs_(const std::bitset<513> &updated_channels) {
+void DMXComponent::publish_inputs_(uint16_t updated_prefix) {
   // Fixed RX channels.
   for (auto &cs : this->static_sensors_) {
     if (cs.channel < 1 || cs.channel > 512) {
@@ -706,7 +800,7 @@ void DMXComponent::publish_inputs_(const std::bitset<513> &updated_channels) {
     }
 
     // Only publish when this channel was updated.
-    if (!updated_channels.test(cs.channel)) {
+    if (cs.channel > updated_prefix) {
       continue;
     }
 
@@ -730,7 +824,7 @@ void DMXComponent::publish_inputs_(const std::bitset<513> &updated_channels) {
       ds.last_channel = channel;
 
       // The selected channel has never been received.
-      if (!this->received_channels_.test(channel)) {
+      if (channel > this->received_prefix_) {
         no_channel();
         continue;
       }
@@ -743,7 +837,7 @@ void DMXComponent::publish_inputs_(const std::bitset<513> &updated_channels) {
     }
 
     // Same channel: publish only when it was updated.
-    if (!updated_channels.test(channel)) {
+    if (channel > updated_prefix) {
       continue;
     }
 
@@ -758,7 +852,7 @@ void DMXComponent::publish_timeout_() {
   // On timeout, sensors publish -1 to indicate loss of DMX signal.
   // Valid DMX channel values are 0..255.
 #ifdef USE_SENSOR
-  this->received_channels_.reset();
+  this->received_prefix_ = 0;
 
   for (auto &cs : this->static_sensors_) {
     cs.sensor->publish_state(-1);
@@ -841,7 +935,36 @@ void DMXComponent::set_slots(uint16_t first_channel, const uint8_t *values, size
     const size_t index = static_cast<size_t>(first_channel) + i;
     this->tx_data_[index] = values[i];
   }
+#ifdef DMX_HAS_AUTO_TX
+  if (this->auto_running_ && !dmx_auto_update(this->dmx_port_, first_channel, values, count)) {
+    ESP_LOGE(TAG, "Autonomous TX update failed");
+    this->on_shutdown();
+  }
+#endif
 }
+
+#ifdef DMX_HAS_AUTO_TX
+void DMXComponent::on_shutdown() {
+  this->tx_stopping_ = true;
+  if (!this->teardown()) {
+    ESP_LOGW(TAG, "Waiting for autonomous TX to stop");
+  }
+}
+
+bool DMXComponent::teardown() {
+  if (this->auto_running_)
+    this->auto_running_ = !dmx_auto_stop(this->dmx_port_, pdMS_TO_TICKS(35));
+  return !this->auto_running_;
+}
+
+#ifdef USE_OTA_STATE_LISTENER
+void DMXComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
+                                       ota::OTAComponent *component) {
+  if (state == ota::OTA_STARTED)
+    this->on_shutdown();
+}
+#endif
+#endif
 
 void DMXComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "DMX Hub:");

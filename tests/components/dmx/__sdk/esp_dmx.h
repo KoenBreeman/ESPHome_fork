@@ -40,7 +40,19 @@ struct __attribute__((packed)) dmx_personality_t {
 using dmx_rx_ready_callback_t = void (*)(dmx_port_t, void *, BaseType_t *);
 inline constexpr dmx_config_t DMX_CONFIG_DEFAULT{0, 32, 0, 0, 0x0100, 0x040100, "4.1.0 " __DATE__, 32, false};
 enum { DMX_PACKET_SIZE = 513 };
+#define DMX_HAS_RECEIVE_INTO
+#define DMX_HAS_AUTO_TX
+enum dmx_receive_result_t { DMX_RX_EMPTY, DMX_RX_COPIED, DMX_RX_REJECTED, DMX_RX_FAILED };
+struct dmx_auto_status_t {
+  uint32_t effective_us;
+  bool clamped;
+};
+inline TickType_t pdMS_TO_TICKS(uint32_t ms) { return ms; }
 namespace dmx_test {
+inline bool running = false;
+inline bool fail_start = false;
+inline bool fail_receive = false;
+inline std::vector<uint8_t> master;
 inline unsigned sent = 0;
 inline uint8_t channel_one = 0;
 inline std::deque<std::vector<uint8_t>> frames;
@@ -77,7 +89,45 @@ inline size_t dmx_receive_dmx(dmx_port_t, dmx_packet_t *packet, size_t, TickType
   packet->size = dmx_test::snapshot.size();
   return packet->size;
 }
+inline dmx_receive_result_t dmx_receive_dmx_into(dmx_port_t port, void *data, size_t capacity, int sc,
+                                                 dmx_packet_t *packet, TickType_t wait) {
+  if (dmx_test::fail_receive) {
+    // A failed lease release can follow a completed copy.
+    std::fill_n(static_cast<uint8_t *>(data), capacity, 99);
+    return DMX_RX_FAILED;
+  }
+  const auto size = dmx_receive_dmx(port, packet, capacity, wait);
+  if (!size)
+    return DMX_RX_EMPTY;
+  if (packet->err != DMX_OK || packet->sc != sc)
+    return DMX_RX_REJECTED;
+  std::copy_n(dmx_test::snapshot.begin(), std::min(capacity, size), static_cast<uint8_t *>(data));
+  return DMX_RX_COPIED;
+}
+inline bool dmx_auto_start(dmx_port_t, const void *frame, size_t size, uint32_t, bool mixed) {
+  if (mixed || dmx_test::fail_start || dmx_test::running)
+    return false;
+  const auto *bytes = static_cast<const uint8_t *>(frame);
+  dmx_test::master.assign(bytes, bytes + size);
+  dmx_test::running = true;
+  return true;
+}
+inline bool dmx_auto_update(dmx_port_t, size_t offset, const void *values, size_t count) {
+  if (!dmx_test::running || offset >= dmx_test::master.size() || count > dmx_test::master.size() - offset)
+    return false;
+  std::copy_n(static_cast<const uint8_t *>(values), count, dmx_test::master.begin() + offset);
+  return true;
+}
+inline bool dmx_auto_status(dmx_port_t, dmx_auto_status_t *status) {
+  *status = {25000, false};
+  return true;
+}
+inline bool dmx_auto_stop(dmx_port_t, TickType_t) {
+  dmx_test::running = false;
+  return true;
+}
 inline size_t dmx_read(dmx_port_t, void *data, size_t size) {
+  size = std::min(size, dmx_test::snapshot.size());
   std::copy_n(dmx_test::snapshot.begin(), size, static_cast<uint8_t *>(data));
   return size;
 }
