@@ -2,7 +2,7 @@ import logging
 
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import logger, uart
+from esphome.components import logger, ota, uart
 from esphome.components.const import CONF_RTS_PIN
 from esphome.components.esp32 import add_idf_component
 from esphome.config_helpers import filter_source_files_from_defines
@@ -22,6 +22,7 @@ CONF_UART_NUM = "uart_num"
 CONF_DMX_ID = "dmx_id"
 CONF_TX_INTERVAL = "tx_interval"
 CONF_RDM = "rdm"
+CONF_AUTONOMOUS_TX = "autonomous_tx"
 
 DEPENDENCIES = ["esp32"]
 AUTO_LOAD = ["uart"]
@@ -122,6 +123,7 @@ CONFIG_SCHEMA = cv.Schema(
             CONF_TX_INTERVAL, default="25ms"
         ): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_TIMEOUT): cv.positive_time_period_milliseconds,
+        cv.Optional(CONF_AUTONOMOUS_TX, default=False): cv.boolean,
         cv.Optional(CONF_RDM): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
@@ -134,6 +136,8 @@ def _final_validate(config) -> None:
     uart.validate_uart_num(uart_num)
 
     mode = config[CONF_MODE]
+    if mode != MODE_TX and config.get(CONF_AUTONOMOUS_TX, False):
+        raise cv.Invalid("Autonomous TX requires TX mode", [CONF_AUTONOMOUS_TX])
     if mode == MODE_TX and config.get(CONF_RDM, False):
         raise cv.Invalid("RDM is only supported in RX mode", [CONF_RDM])
 
@@ -174,6 +178,9 @@ async def to_code(config):
     cg.add(var.set_uart_num(config[CONF_UART_NUM]))
     cg.add(var.set_mode(MODE_TO_ENUM[config[CONF_MODE]]))
     cg.add(var.set_tx_interval(config[CONF_TX_INTERVAL].total_milliseconds))
+    if config.get(CONF_AUTONOMOUS_TX):
+        cg.add(var.set_autonomous_tx(True))
+        ota.request_ota_state_listeners()
     if timeout := config.get(CONF_TIMEOUT):
         cg.add(var.set_rx_timeout(timeout.total_milliseconds))
     cg.add(var.set_rdm_enabled(config.get(CONF_RDM, config[CONF_MODE] == MODE_RX)))
@@ -182,5 +189,5 @@ async def to_code(config):
         name="esp_dmx",
         repo="https://github.com/KoenBreeman/esp_dmx.git",
         # Test candidate; release tag only after review and hardware validation.
-        ref="77360720a81f8e2d25afcf52382a096550f21a23",
+        ref="626f8175585b1acd579bb04ec9d87bf1287492b9",
     )

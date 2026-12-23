@@ -45,7 +45,17 @@ enum {
   DMX_PARAMETER_TYPE_DYNAMIC = 1,
   DMX_PARAMETER_TYPE_STATIC = 3,
 };
+#define DMX_HAS_TRY_SNAPSHOT
+struct dmx_parameter_snapshot_item_t {
+  rdm_sub_device_t sub_device;
+  rdm_pid_t pid;
+  void *destination;
+  size_t size;
+};
 namespace dmx_test {
+inline uint64_t version = 0;
+inline unsigned reads = 0;
+inline bool fail_copy = false;
 struct Parameter {
   size_t size;
   uint16_t value;
@@ -61,7 +71,10 @@ inline bool dmx_parameter_add(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid, i
   dmx_test::Parameter param{size, 0};
   if (size == sizeof(param.value))
     std::memcpy(&param.value, value, size);
-  return dmx_test::parameters.emplace(std::make_pair(sub, pid), param).second;
+  const bool added = dmx_test::parameters.emplace(std::make_pair(sub, pid), param).second;
+  if (added)
+    ++dmx_test::version;
+  return added;
 }
 inline bool dmx_parameter_exists(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid) {
   return dmx_test::parameters.contains({sub, pid});
@@ -84,8 +97,21 @@ inline size_t dmx_parameter_set(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid,
   if (dmx_test::fail_parameter_write || size != sizeof(uint16_t) || dmx_parameter_size(0, sub, pid) != size)
     return 0;
   std::memcpy(&dmx_test::parameters.at({sub, pid}).value, value, size);
+  ++dmx_test::version;
   ++dmx_test::parameter_writes;
   return size;
+}
+inline bool dmx_parameter_try_snapshot(dmx_port_t port, const dmx_parameter_snapshot_item_t *items, size_t count,
+                                       uint64_t *version) {
+  if (count > 1 || (count && dmx_test::fail_copy))
+    return false;
+  if (count) {
+    ++dmx_test::reads;
+    if (dmx_parameter_copy(port, items->sub_device, items->pid, items->destination, items->size) != items->size)
+      return false;
+  }
+  *version = dmx_test::version;
+  return true;
 }
 inline bool rdm_definition_set(dmx_port_t, rdm_sub_device_t sub, rdm_pid_t pid,
                                const rdm_parameter_definition_t *definition) {

@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cmath>
 
-#include <bitset>
 #include <cstddef>
 #include <cstdint>
 
@@ -24,6 +23,9 @@
 #endif
 
 #include <esp_dmx.h>
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+#include "esphome/components/ota/ota_backend.h"
+#endif
 #include "driver/uart.h"
 
 #ifdef USE_ESP32
@@ -112,11 +114,24 @@ struct RdmChannel {
 };
 #endif
 
-class DMXComponent : public Component {
+class DMXComponent : public Component
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+    ,
+                     public ota::OTAGlobalStateListener
+#endif
+{
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
+#endif
  public:
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void set_autonomous_tx(bool enabled) { this->autonomous_tx_ = enabled; }
+#ifdef DMX_HAS_AUTO_TX
+  void on_shutdown() override;
+  bool teardown() override;
+#endif
 
   void set_tx_pin(int pin) { this->tx_pin_ = pin; }
   void set_rx_pin(int pin) { this->rx_pin_ = pin; }
@@ -185,7 +200,7 @@ class DMXComponent : public Component {
   void set_dynamic_channel_(DMXChannelNumber &number, uint16_t address);
 #endif
 #ifdef USE_SENSOR
-  void publish_inputs_(const std::bitset<513> &updated_channels);
+  void publish_inputs_(uint16_t updated_prefix);
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
@@ -196,7 +211,7 @@ class DMXComponent : public Component {
 
   static void rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken);
   void register_rx_callback_();
-  bool drain_rx_(std::bitset<513> &updated_channels);
+  bool drain_rx_(uint16_t &updated_prefix);
 
 #ifdef ESPHOME_DMX_HAS_RDM
   static void rdm_task(void *arg);
@@ -223,6 +238,11 @@ class DMXComponent : public Component {
   uint8_t rx_data_[DMX_PACKET_SIZE]{};
   uint8_t tx_data_[DMX_PACKET_SIZE]{};
 
+  bool autonomous_tx_{false};
+#ifdef DMX_HAS_AUTO_TX
+  bool auto_running_{false};
+  bool tx_stopping_{false};
+#endif
   uint32_t last_tx_ms_{0};
 
   DMXMode mode_{DMXMode::DMX_MODE_RX};
@@ -260,12 +280,16 @@ class DMXComponent : public Component {
   TaskHandle_t rdm_task_handle_{nullptr};
 
   std::atomic_bool rdm_update_pending_{false};
+#ifdef DMX_HAS_TRY_SNAPSHOT
+  uint64_t applied_version_{0};
+  bool applied_version_valid_{false};
+#endif
 #endif
 
  private:
   // Tracks which DMX channels have been received since the last timeout.
   // Index 0 is reserved for the DMX start code.
-  std::bitset<513> received_channels_{};
+  uint16_t received_prefix_{0};
 };
 
 }  // namespace esphome::dmx
