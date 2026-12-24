@@ -118,7 +118,7 @@ inline dmx_receive_result_t dmx_receive_dmx_into(dmx_port_t port, void *data, si
   std::copy_n(dmx_test::snapshot.begin(), std::min(capacity, size), static_cast<uint8_t *>(data));
   return DMX_RX_COPIED;
 }
-#define DMX_HAS_TX_IS_IDLE 1
+#define DMX_HAS_TX_IS_IDLE 1  // NOLINT: preprocessor capability macro
 
 namespace dmx_test {
 inline bool fail_update = false;
