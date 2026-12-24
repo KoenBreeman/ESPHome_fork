@@ -778,8 +778,7 @@ void DMXComponent::loop() {
 
     if (this->auto_running_ && !this->tx_stopping_) {
       dmx_auto_status_t status{};
-      if (!dmx_auto_status(this->dmx_port_, &status) ||
-          status.phase == DMX_AUTO_FAULT ||
+      if (!dmx_auto_status(this->dmx_port_, &status) || status.phase == DMX_AUTO_FAULT ||
           status.phase == DMX_AUTO_STOPPED) {
         ESP_LOGE(TAG, "Autonomous TX fault, requesting recovery");
         this->auto_retry_pending_ = true;
@@ -805,8 +804,7 @@ void DMXComponent::loop() {
 #ifdef DMX_HAS_AUTO_TX
       // The first normal send boundary follows setup and output restoration.
       if (this->autonomous_tx_ &&
-          (!this->auto_retry_pending_ ||
-           now - this->auto_retry_since_ms_ >= AUTO_RETRY_INTERVAL_MS)) {
+          (!this->auto_retry_pending_ || now - this->auto_retry_since_ms_ >= AUTO_RETRY_INTERVAL_MS)) {
         this->auto_running_ =
             dmx_auto_start(this->dmx_port_, this->tx_data_, DMX_PACKET_SIZE, this->tx_interval_ms_, false);
         if (this->auto_running_) {
@@ -978,8 +976,7 @@ void DMXComponent::set_slots(uint16_t first_channel, const uint8_t *values, size
     this->tx_data_[index] = values[i];
   }
 #ifdef DMX_HAS_AUTO_TX
-  if (this->auto_running_ && !this->tx_stopping_ &&
-      !dmx_auto_update(this->dmx_port_, first_channel, values, count)) {
+  if (this->auto_running_ && !this->tx_stopping_ && !dmx_auto_update(this->dmx_port_, first_channel, values, count)) {
     ESP_LOGE(TAG, "Autonomous TX update failed, requesting recovery");
     this->auto_retry_pending_ = true;
     this->tx_stopping_ = true;
@@ -1016,8 +1013,7 @@ void DMXComponent::on_ota_global_state(ota::OTAState state, float progress, uint
     if (!this->teardown()) {
       ESP_LOGW(TAG, "Waiting for autonomous TX to stop");
     }
-  } else if ((state == ota::OTA_ABORT || state == ota::OTA_ERROR) &&
-             this->tx_ota_paused_) {
+  } else if ((state == ota::OTA_ABORT || state == ota::OTA_ERROR) && this->tx_ota_paused_) {
     this->tx_ota_paused_ = false;
     this->tx_recovering_ = true;
   }
