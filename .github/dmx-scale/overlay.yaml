@@ -1,0 +1,94 @@
+---
+# Full-line anchors in the current production dmx.cpp. Each must occur once.
+rdm-heap-header:
+  before: |
+    #include "rdm/responder/include/utils.h"
+    #include <cstdio>
+  after: |
+    #include "rdm/responder/include/utils.h"
+    #include "esp_heap_caps.h"
+    #include <cstdio>
+rdm-scale-limit:
+  before: |
+    static constexpr rdm_pid_t RDM_CHANNEL_PID_BASE = 0x8001;
+    static constexpr size_t RDM_MAX_CHANNELS = 104;
+  after: |
+    static constexpr rdm_pid_t RDM_CHANNEL_PID_BASE = 0x8001;
+    // Scale fixture only. Never flash this firmware.
+    static constexpr size_t RDM_MAX_CHANNELS = 512;
+    static constexpr bool RDM_SCALE_USE_INDEX = @USE_INDEX@;
+rdm-heap-logger:
+  before: |
+    static bool is_channel_pid(rdm_pid_t pid) {
+      return pid >= RDM_CHANNEL_PID_BASE && pid < RDM_CHANNEL_PID_BASE + RDM_MAX_CHANNELS;
+    }
+  after: |
+    // Called during setup or once after a registration retry.
+    static void log_rdm_scale_heap(const char *phase, size_t count, bool complete) {
+      constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+      ESP_LOGI(TAG, "RDM22O phase=%s channels=%u index_requested=%u complete=%u free_internal=%u largest_internal=%u "
+                    "minimum_internal=%u free_8bit=%u",
+               phase, static_cast<unsigned>(count), static_cast<unsigned>(RDM_SCALE_USE_INDEX),
+               static_cast<unsigned>(complete), static_cast<unsigned>(heap_caps_get_free_size(caps)),
+               static_cast<unsigned>(heap_caps_get_largest_free_block(caps)),
+               static_cast<unsigned>(heap_caps_get_minimum_free_size(caps)),
+               static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)));
+    }
+
+    static bool is_channel_pid(rdm_pid_t pid) {
+      return pid >= RDM_CHANNEL_PID_BASE && pid < RDM_CHANNEL_PID_BASE + RDM_MAX_CHANNELS;
+    }
+rdm-index-capacity:
+  before: |2
+      if (!dmx_sub_device_set_index_capacity(this->dmx_port_, count)) {
+        ESP_LOGW(TAG, "RDM: could not allocate subdevice index; using linked list");
+      }
+  after: |2
+      if (!dmx_sub_device_set_index_capacity(this->dmx_port_, RDM_SCALE_USE_INDEX ? count : 0)) {
+        ESP_LOGW(TAG, "RDM: could not allocate subdevice index; using linked list");
+      }
+before-driver-install:
+  before: |2
+        const size_t count = std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS);
+        config.root_device_parameter_count = RDM_BASE_ROOT_PARAMETER_COUNT + count;
+  after: |2
+        const size_t count = std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS);
+        log_rdm_scale_heap("before_install", count, false);
+        config.root_device_parameter_count = RDM_BASE_ROOT_PARAMETER_COUNT + count;
+after-registration:
+  before: |2
+          if (xTaskCreate(rdm_task, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
+  after: |2
+          log_rdm_scale_heap("after_registration", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
+                             this->rdm_registration_complete_);
+          if (xTaskCreate(rdm_task, "rdm_rx", 4096, this, tskIDLE_PRIORITY + 2, &this->rdm_task_handle_) != pdPASS) {
+after-task-create:
+  before: |2
+            ESP_LOGE(TAG, "Failed to create RDM responder task");
+            vSemaphoreDelete(this->rdm_mutex_);
+            this->rdm_mutex_ = nullptr;
+            dmx_driver_delete(this->dmx_port_);
+            this->mark_failed();
+            return;
+          }
+  after: |2
+            ESP_LOGE(TAG, "Failed to create RDM responder task");
+            vSemaphoreDelete(this->rdm_mutex_);
+            this->rdm_mutex_ = nullptr;
+            dmx_driver_delete(this->dmx_port_);
+            this->mark_failed();
+            return;
+          }
+          log_rdm_scale_heap("after_task_create", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
+                             this->rdm_registration_complete_);
+after-registration-retry:
+  before: |2
+            this->register_rdm_channels_();
+            xSemaphoreGive(this->rdm_mutex_);
+  after: |2
+            this->register_rdm_channels_();
+            xSemaphoreGive(this->rdm_mutex_);
+            if (this->rdm_registration_complete_) {
+              log_rdm_scale_heap("registration_retry_complete", std::min(this->rdm_channels_.size(), RDM_MAX_CHANNELS),
+                                 true);
+            }

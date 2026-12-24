@@ -1568,6 +1568,10 @@ jobs:
             # Only the chip this leg builds; CI otherwise installs every toolchain
             $env:ESPHOME_IDF_DEFAULT_TARGETS = "${{ matrix.idf_target }}"
           }
+          if ("${{ matrix.toolchain }}" -eq "sdk-nrf") {
+            # Keep Zephyr dependency file paths within the Windows path limit.
+            $env:ESPHOME_BUILD_PATH = 'D:\b'
+          }
           $arguments = "script/test_build_components.py", "-e", "compile", "-t", "${{ matrix.target }}", "-c", "${{ matrix.component }}", "--base-only", "--toolchain", "${{ matrix.toolchain }}", "--fail-on-no-tests"
           $p = Start-Process -FilePath python -ArgumentList $arguments -NoNewWindow -PassThru
           # Reading the handle keeps ExitCode available after the process exits
@@ -1966,6 +1970,83 @@ jobs:
             --target-json ./memory-analysis/memory-analysis-target.json \
             --pr-json ./memory-analysis/memory-analysis-pr.json
 
+  dmx-22m-ab:
+    name: DMX Fix22M compile-only (${{ matrix.variant }})
+    if: github.repository == 'KoenBreeman/ESPHome_fork' && github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    runs-on: ubuntu-24.04
+    needs: common
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Python
+        uses: $/.github/actions/restore-python
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+          cache-key: ${{ needs.common.outputs.cache-key }}
+      - name: Compile isolated candidate
+        env:
+          AB_VARIANT: ${{ matrix.variant }}
+        run: |
+          . venv/bin/activate
+          python .github/dmx-22m-ab/build.py
+      - name: Preserve compile-only results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dmx-22m-compile-only-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/dmx-22m-results/*.log
+            ${{ runner.temp }}/dmx-22m-results/*.txt
+            ${{ runner.temp }}/dmx-22m-results/ab.yaml
+            ${{ runner.temp }}/dmx-22m-results/firmware/
+          if-no-files-found: warn
+          retention-days: 7
+
+  dmx-scale:
+    name: DMX Scale (${{ matrix.count }}, index ${{ matrix.index }})
+    if: github.repository == 'KoenBreeman/ESPHome_fork' && github.event_name == 'pull_request' && github.event.pull_request.number == 6
+    runs-on: ubuntu-24.04
+    needs: common
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        count: [104, 256, 512]
+        index: [disabled, enabled]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore Python
+        uses: $/.github/actions/restore-python
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+          cache-key: ${{ needs.common.outputs.cache-key }}
+      - name: Validate and compile isolated scale fixture
+        shell: bash
+        run: |
+          results="$RUNNER_TEMP/dmx-scale-${{ matrix.count }}-${{ matrix.index }}"
+          mkdir -p "$results"
+          . venv/bin/activate
+          python .github/dmx-scale/build.py "${{ matrix.count }}" "${{ matrix.index }}" 2>&1 | tee "$results/fixture.log"
+      - name: Preserve diagnostics without firmware
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dmx-scale-${{ matrix.count }}-${{ matrix.index }}
+          path: |
+            ${{ runner.temp }}/dmx-scale-${{ matrix.count }}-${{ matrix.index }}/*.log
+            ${{ runner.temp }}/dmx-scale-${{ matrix.count }}-${{ matrix.index }}/manifest.json
+            ${{ runner.temp }}/dmx-scale-${{ matrix.count }}-${{ matrix.index }}/scale.yaml
+          if-no-files-found: error
+          retention-days: 7
+
   ci-status:
     name: CI Status
     runs-on: ubuntu-24.04
@@ -1998,6 +2079,8 @@ jobs:
       - memory-impact-target-branch
       - memory-impact-pr-branch
       - memory-impact-comment
+      - dmx-22m-ab
+      - dmx-scale
     if: always()
     steps:
       - name: Check job results

@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cmath>
 
-#include <bitset>
 #include <cstddef>
 #include <cstdint>
 
@@ -24,13 +23,16 @@
 #endif
 
 #include <esp_dmx.h>
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+#include "esphome/components/ota/ota_backend.h"
+#endif
 #include "driver/uart.h"
 
 #ifdef USE_ESP32
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#define ESPHOME_DMX_HAS_RX_TASK
+// FreeRTOS is used only for RDM response processing and the ISR wake signature.
 #endif
 
 #if __has_include(<rdm/responder.h>)
@@ -62,8 +64,31 @@ struct StaticChannelSensor {
 #endif
 
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
+class DMXComponent;
+
+class DMXChannelNumber final : public number::Number {
+ public:
+  DMXChannelNumber(DMXComponent *parent, uint16_t initial_channel, bool restore)
+      : parent_(parent), channel_(initial_channel), restore_(restore) {}
+  uint16_t channel() const { return this->channel_; }
+
+ protected:
+  friend class DMXComponent;
+  void control(float value) override;
+  void restore_channel_();
+  void apply_channel_(uint16_t channel);
+
+  DMXComponent *parent_;
+  ESPPreferenceObject preference_{};
+  uint16_t channel_;
+#ifdef ESPHOME_DMX_HAS_RDM
+  uint16_t rdm_index_{0};
+#endif
+  bool restore_;
+};
+
 struct DynamicChannelSensor {
-  number::Number *channel_number;
+  DMXChannelNumber *channel_number;
   sensor::Sensor *sensor;
   uint16_t last_channel{0};
 };
@@ -78,15 +103,10 @@ enum class RdmChannelType : uint8_t {
 struct RdmChannel {
   RdmChannelType type{RdmChannelType::RDM_CHANNEL_TYPE_FIXED};
   uint16_t dmx_address{1};
-  uint8_t rdm_registration_flags{0};
+  uint16_t sub_device{0};
+  uint16_t rdm_registration_flags{0};
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
-  number::Number *number_entity{nullptr};
-  uint16_t last_number_address{0};
-  uint16_t pending_rdm_address{0};
-  uint16_t previous_rdm_address{0};
-  bool number_state_initialized{false};
-  bool rdm_confirmation_pending{false};
-  uint32_t rdm_confirmation_started{0};
+  DMXChannelNumber *number_entity{nullptr};
 #endif
 #ifdef USE_SENSOR
   sensor::Sensor *sensor_entity{nullptr};
@@ -94,11 +114,24 @@ struct RdmChannel {
 };
 #endif
 
-class DMXComponent : public Component {
+class DMXComponent : public Component
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+    ,
+                     public ota::OTAGlobalStateListener
+#endif
+{
+#if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *component) override;
+#endif
  public:
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void set_autonomous_tx(bool enabled) { this->autonomous_tx_ = enabled; }
+#ifdef DMX_HAS_AUTO_TX
+  void on_shutdown() override;
+  bool teardown() override;
+#endif
 
   void set_tx_pin(int pin) { this->tx_pin_ = pin; }
   void set_rx_pin(int pin) { this->rx_pin_ = pin; }
@@ -144,22 +177,14 @@ class DMXComponent : public Component {
 #if defined(USE_SENSOR) && defined(USE_NUMBER)
   SLOT_LIST_REQUIRES(DMX_DYNAMIC_SENSOR_COUNT)
 
-  void register_dynamic_channel_sensor(number::Number *channel_number, sensor::Sensor *sens) {
+  void register_dynamic_channel_sensor(DMXChannelNumber *channel_number, sensor::Sensor *sens) {
     this->dynamic_sensors_.push_back({channel_number, sens});
-
 #ifdef ESPHOME_DMX_HAS_RDM
+    channel_number->rdm_index_ = this->rdm_channels_.size();
     RdmChannel binding{};
     binding.type = RdmChannelType::RDM_CHANNEL_TYPE_DYNAMIC;
     binding.number_entity = channel_number;
     binding.sensor_entity = sens;
-
-    if (channel_number != nullptr && channel_number->has_state()) {
-      const float state = channel_number->state;
-      if (std::isfinite(state) && state >= 1.0f && state <= 512.0f && std::floor(state) == state) {
-        binding.dmx_address = static_cast<uint16_t>(state);
-      }
-    }
-
     this->rdm_channels_.push_back(binding);
 #endif
   }
@@ -170,20 +195,26 @@ class DMXComponent : public Component {
 #endif
 
  protected:
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+  friend class DMXChannelNumber;
+  void set_dynamic_channel_(DMXChannelNumber &number, uint16_t address);
+#endif
 #ifdef USE_SENSOR
-  void publish_inputs_(const std::bitset<513> &updated_channels);
+  void publish_inputs_(uint16_t updated_prefix);
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
-  void setup_rdm_();
+  bool setup_rdm_();
   void register_rdm_channels_();
-  void sync_rdm_to_numbers_();
-  void sync_numbers_to_rdm_();
+  void apply_rdm_channels_();
 #endif
 
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-  void mark_rx_frame_received_();
-  static void rx_task(void *arg);
+  static void rx_ready_isr(dmx_port_t port, void *context, BaseType_t *task_awoken);
+  void register_rx_callback_();
+  bool drain_rx_(uint16_t &updated_prefix);
+
+#ifdef ESPHOME_DMX_HAS_RDM
+  static void rdm_task(void *arg);
 #endif
 
   void publish_timeout_();
@@ -207,6 +238,17 @@ class DMXComponent : public Component {
   uint8_t rx_data_[DMX_PACKET_SIZE]{};
   uint8_t tx_data_[DMX_PACKET_SIZE]{};
 
+  bool autonomous_tx_{false};
+#ifdef DMX_HAS_AUTO_TX
+  bool auto_running_{false};
+  bool tx_stopping_{false};
+  bool tx_recovering_{false};
+  bool tx_shutdown_{false};
+  bool tx_ota_paused_{false};
+  bool auto_retry_pending_{false};
+  uint32_t auto_retry_since_ms_{0};
+  static constexpr uint32_t AUTO_RETRY_INTERVAL_MS = 1000;
+#endif
   uint32_t last_tx_ms_{0};
 
   DMXMode mode_{DMXMode::DMX_MODE_RX};
@@ -222,15 +264,11 @@ class DMXComponent : public Component {
 
   bool rdm_enabled_{true};
 
-#ifdef ESPHOME_DMX_HAS_RX_TASK
-  TaskHandle_t rx_task_handle_{nullptr};
-
-  // The RX task writes new slot values; the loop processes them later.
-  SemaphoreHandle_t rx_cache_mutex_{nullptr};
-  uint8_t rx_cache_data_[DMX_PACKET_SIZE]{};
-  std::bitset<513> rx_pending_channels_{};
-  std::atomic<uint32_t> rx_last_frame_ms_{0};
-  std::atomic_bool rx_frame_pending_{false};
+  bool rx_callback_registered_{false};
+  bool rx_packet_error_logged_{false};
+#if defined(USE_SENSOR) && defined(USE_NUMBER)
+  // Number state changes request a loop pass even without a new DMX frame.
+  bool rx_selection_pending_{false};
 #endif
 
 #ifdef ESPHOME_DMX_HAS_RDM
@@ -242,15 +280,22 @@ class DMXComponent : public Component {
   [[no_unique_address]] SlotList<rdm_parameter_definition_t, DMX_STATIC_SENSOR_COUNT + DMX_DYNAMIC_SENSOR_COUNT>
       rdm_definitions_{};
 
+  const rdm_parameter_definition_t *rdm_supported_parameters_definition_{nullptr};
+  bool rdm_registration_complete_{false};
   SemaphoreHandle_t rdm_mutex_{nullptr};
+  TaskHandle_t rdm_task_handle_{nullptr};
 
   std::atomic_bool rdm_update_pending_{false};
+#ifdef DMX_HAS_TRY_SNAPSHOT
+  uint64_t applied_version_{0};
+  bool applied_version_valid_{false};
+#endif
 #endif
 
  private:
   // Tracks which DMX channels have been received since the last timeout.
   // Index 0 is reserved for the DMX start code.
-  std::bitset<513> received_channels_{};
+  uint16_t received_prefix_{0};
 };
 
 }  // namespace esphome::dmx

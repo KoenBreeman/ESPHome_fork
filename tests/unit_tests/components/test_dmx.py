@@ -50,6 +50,19 @@ def test_rdm_mode(tmp_path: Path, mode: str, rdm: bool | None, valid: bool) -> N
         )
 
 
+@pytest.mark.parametrize("ms", [1, 10, 22, 23, 25, 1000, 5000])
+def test_autonomous_tx_interval(tmp_path: Path, ms: int) -> None:
+    result = _validate(
+        tmp_path, {"mode": "tx", "autonomous_tx": True, "tx_interval": f"{ms}ms"}
+    )
+    assert not result.errors
+
+
+def test_autonomous_rx_rejected(tmp_path: Path) -> None:
+    result = _validate(tmp_path, {"mode": "rx", "autonomous_tx": True})
+    assert any("Autonomous TX requires TX mode" in str(err) for err in result.errors)
+
+
 @pytest.mark.parametrize(("uart_num", "valid"), [(2, True), (3, False)])
 def test_esp_dmx_uart_limit(tmp_path: Path, uart_num: int, valid: bool) -> None:
     result = _validate(tmp_path, {"uart_num": uart_num})
@@ -85,6 +98,60 @@ def test_duplicate_channels_across_platforms(tmp_path: Path) -> None:
     )
 
 
+def test_duplicate_channel_reports_only_conflicting_lights(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"mode": "tx"},
+        light=[
+            {
+                "platform": "dmx",
+                "name": name,
+                "dmx_id": "dmx_bus",
+                "type": "dimmer",
+                "first_channel": channel,
+            }
+            for name, channel in [("A", 1), ("B", 5), ("C", 5)]
+        ],
+    )
+    conflicts = [
+        err
+        for err in result.errors
+        if "DMX channel 5 is used more than once" in str(err)
+    ]
+    assert conflicts
+    for err in conflicts:
+        assert "light 'B'" in str(err) and "light 'C'" in str(err)
+        assert "light 'A'" not in str(err)
+        assert err.path[:2] in (["light", 1], ["light", 2])
+
+
+def test_duplicate_number_channel_reports_both_names(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"mode": "tx"},
+        number=[
+            {
+                "platform": "dmx",
+                "dmx_id": "dmx_bus",
+                "channels": [
+                    {"name": "First", "channel": 5},
+                    {"name": "Second", "channel": 5},
+                ],
+            }
+        ],
+    )
+    conflicts = [
+        err
+        for err in result.errors
+        if "DMX channel 5 is used more than once" in str(err)
+    ]
+    assert conflicts
+    for err in conflicts:
+        assert "number 'First'" in str(err)
+        assert "number 'Second'" in str(err)
+        assert "channels" in err.path
+
+
 @pytest.mark.asyncio
 async def test_tx_number_initial_states_use_their_channels() -> None:
     numbers = AsyncMock()
@@ -108,3 +175,49 @@ async def test_tx_number_initial_states_use_their_channels() -> None:
         "hub->set_tx_number_publisher(esphome__hub__tx_number_fn);"
         in CORE.cpp_main_section
     )
+
+
+@pytest.mark.parametrize(
+    ("selection", "valid"),
+    [
+        ({"channel": 1}, True),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 512}}, True),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 0}}, False),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 513}}, False),
+        ({"dynamic_channel": {"name": "RX address", "initial_value": 1.5}}, False),
+        ({"channel": 1, "dynamic_channel": {"name": "RX address"}}, False),
+        ({}, False),
+        ({"channel_id": "external_number"}, False),
+    ],
+)
+def test_rx_channel_selection(tmp_path: Path, selection: dict, valid: bool) -> None:
+    result = _validate(
+        tmp_path, {"rdm": False}, sensor=[{"platform": "dmx", "name": "RX"} | selection]
+    )
+    assert bool(result.errors) is not valid
+
+
+def test_dynamic_number_can_be_used_by_local_automation(tmp_path: Path) -> None:
+    result = _validate(
+        tmp_path,
+        {"rdm": False},
+        sensor=[
+            {
+                "platform": "dmx",
+                "name": "DMX value",
+                "dynamic_channel": {
+                    "name": "RX address",
+                    "id": "rx_address",
+                    "initial_value": 17,
+                    "restore_value": True,
+                    "on_value": [{"then": [{"logger.log": "Address changed"}]}],
+                },
+            }
+        ],
+        esphome={
+            "name": "test-dmx",
+            "on_boot": [{"then": [{"number.set": {"id": "rx_address", "value": 512}}]}],
+        },
+        logger={},
+    )
+    assert not result.errors
