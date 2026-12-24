@@ -808,8 +808,9 @@ void DMXComponent::loop() {
         this->auto_running_ =
             dmx_auto_start(this->dmx_port_, this->tx_data_, DMX_PACKET_SIZE, this->tx_interval_ms_, false);
         if (this->auto_running_) {
-          if (this->auto_retry_pending_)
+          if (this->auto_retry_pending_) {
             ESP_LOGI(TAG, "Autonomous TX recovered");
+          }
           this->auto_retry_pending_ = false;
           dmx_auto_status_t status{};
           if (dmx_auto_status(this->dmx_port_, &status) && status.clamped) {
