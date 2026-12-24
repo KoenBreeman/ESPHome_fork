@@ -242,6 +242,12 @@ class DMXComponent : public Component
 #ifdef DMX_HAS_AUTO_TX
   bool auto_running_{false};
   bool tx_stopping_{false};
+  bool tx_recovering_{false};
+  bool tx_shutdown_{false};
+  bool tx_ota_paused_{false};
+  bool auto_retry_pending_{false};
+  uint32_t auto_retry_since_ms_{0};
+  static constexpr uint32_t AUTO_RETRY_INTERVAL_MS = 1000;
 #endif
   uint32_t last_tx_ms_{0};
 

@@ -19,7 +19,7 @@ REPO = HERE.parents[1]
 DMX = Path("esphome/components/dmx")
 IDF_MANIFEST = Path("esphome/idf_component.yml")
 SMOKE = Path(".github/dmx-22m-ab/smoke.yaml")
-DRIVER = "77360720a81f8e2d25afcf52382a096550f21a23"
+DRIVER = "449c683985491aaea6c388f57a7127bd2f24ec66"
 DRIVER_REPO = "https://github.com/KoenBreeman/esp_dmx.git"
 
 

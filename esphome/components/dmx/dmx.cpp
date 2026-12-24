@@ -766,24 +766,62 @@ void DMXComponent::loop() {
   // TX mode: ESPHome is the DMX controller.
   if (this->mode_ == DMXMode::DMX_MODE_TX) {
 #ifdef DMX_HAS_AUTO_TX
-    if (this->tx_stopping_ || this->auto_running_)
+    if (this->tx_shutdown_)
+      return;
+
+    if (this->tx_ota_paused_) {
+      // Retry an incomplete stop without allowing legacy transmission.
+      if (this->auto_running_)
+        this->teardown();
+      return;
+    }
+
+    if (this->auto_running_ && !this->tx_stopping_) {
+      dmx_auto_status_t status{};
+      if (!dmx_auto_status(this->dmx_port_, &status) ||
+          status.phase == DMX_AUTO_FAULT ||
+          status.phase == DMX_AUTO_STOPPED) {
+        ESP_LOGE(TAG, "Autonomous TX fault, requesting recovery");
+        this->auto_retry_pending_ = true;
+        this->tx_stopping_ = true;
+        this->tx_recovering_ = true;
+      }
+    }
+
+    if (this->tx_stopping_) {
+      if (!this->tx_recovering_ || !this->teardown())
+        return;
+
+      this->tx_stopping_ = false;
+      this->tx_recovering_ = false;
+      if (this->auto_retry_pending_)
+        this->auto_retry_since_ms_ = now;
+    }
+
+    if (this->auto_running_)
       return;
 #endif
     if (now - this->last_tx_ms_ >= this->tx_interval_ms_) {
 #ifdef DMX_HAS_AUTO_TX
       // The first normal send boundary follows setup and output restoration.
-      if (this->autonomous_tx_) {
+      if (this->autonomous_tx_ &&
+          (!this->auto_retry_pending_ ||
+           now - this->auto_retry_since_ms_ >= AUTO_RETRY_INTERVAL_MS)) {
         this->auto_running_ =
             dmx_auto_start(this->dmx_port_, this->tx_data_, DMX_PACKET_SIZE, this->tx_interval_ms_, false);
         if (this->auto_running_) {
+          if (this->auto_retry_pending_)
+            ESP_LOGI(TAG, "Autonomous TX recovered");
+          this->auto_retry_pending_ = false;
           dmx_auto_status_t status{};
           if (dmx_auto_status(this->dmx_port_, &status) && status.clamped) {
             ESP_LOGW(TAG, "Autonomous TX interval adjusted to %u us", static_cast<unsigned>(status.effective_us));
           }
           return;
         }
-        ESP_LOGW(TAG, "Autonomous TX start failed, using legacy TX");
-        this->autonomous_tx_ = false;
+        ESP_LOGW(TAG, "Autonomous TX start failed, temporarily using legacy TX");
+        this->auto_retry_pending_ = true;
+        this->auto_retry_since_ms_ = now;
       }
 #endif
       this->send_universe_();
@@ -870,7 +908,11 @@ void DMXComponent::publish_timeout_() {
 
 void DMXComponent::send_universe_() {
   // Don't overwrite the driver buffer while a frame is still going out.
+#ifdef DMX_HAS_TX_IS_IDLE
+  if (!dmx_tx_is_idle(this->dmx_port_)) {
+#else
   if (!dmx_wait_sent(this->dmx_port_, 0)) {
+#endif
     return;
   }
 
@@ -936,15 +978,20 @@ void DMXComponent::set_slots(uint16_t first_channel, const uint8_t *values, size
     this->tx_data_[index] = values[i];
   }
 #ifdef DMX_HAS_AUTO_TX
-  if (this->auto_running_ && !dmx_auto_update(this->dmx_port_, first_channel, values, count)) {
-    ESP_LOGE(TAG, "Autonomous TX update failed");
-    this->on_shutdown();
+  if (this->auto_running_ && !this->tx_stopping_ &&
+      !dmx_auto_update(this->dmx_port_, first_channel, values, count)) {
+    ESP_LOGE(TAG, "Autonomous TX update failed, requesting recovery");
+    this->auto_retry_pending_ = true;
+    this->tx_stopping_ = true;
+    this->tx_recovering_ = true;
   }
 #endif
 }
 
 #ifdef DMX_HAS_AUTO_TX
 void DMXComponent::on_shutdown() {
+  this->tx_shutdown_ = true;
+  this->tx_recovering_ = false;
   this->tx_stopping_ = true;
   if (!this->teardown()) {
     ESP_LOGW(TAG, "Waiting for autonomous TX to stop");
@@ -960,8 +1007,20 @@ bool DMXComponent::teardown() {
 #ifdef USE_OTA_STATE_LISTENER
 void DMXComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
                                        ota::OTAComponent *component) {
-  if (state == ota::OTA_STARTED)
-    this->on_shutdown();
+  if (this->tx_shutdown_)
+    return;
+
+  if (state == ota::OTA_STARTED) {
+    this->tx_ota_paused_ = true;
+    this->tx_stopping_ = true;
+    if (!this->teardown()) {
+      ESP_LOGW(TAG, "Waiting for autonomous TX to stop");
+    }
+  } else if ((state == ota::OTA_ABORT || state == ota::OTA_ERROR) &&
+             this->tx_ota_paused_) {
+    this->tx_ota_paused_ = false;
+    this->tx_recovering_ = true;
+  }
 }
 #endif
 #endif
