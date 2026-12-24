@@ -465,11 +465,11 @@ TEST_F(DMXHost, TransmitRespectsIntervalAndRetriesBusyWithoutLosingChanges) {
   EXPECT_EQ(dmx_test::sent, 0);
   dmx_test::busy = true;
   this->tick(component, 25);
-  #ifdef DMX_HAS_TX_IS_IDLE
+#ifdef DMX_HAS_TX_IS_IDLE
   EXPECT_EQ(dmx_test::wait_ticks, UINT32_MAX);
-  #else
+#else
   EXPECT_EQ(dmx_test::wait_ticks, 0);
-  #endif
+#endif
   EXPECT_EQ(dmx_test::sent, 0);
   EXPECT_EQ(dmx_test::written_size, 0);
   component.set_slot(1, 99);
