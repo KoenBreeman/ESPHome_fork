@@ -43,9 +43,17 @@ enum { DMX_PACKET_SIZE = 513 };
 #define DMX_HAS_RECEIVE_INTO
 #define DMX_HAS_AUTO_TX
 enum dmx_receive_result_t { DMX_RX_EMPTY, DMX_RX_COPIED, DMX_RX_REJECTED, DMX_RX_FAILED };
+enum dmx_auto_phase_t {
+  DMX_AUTO_STOPPED, DMX_AUTO_INTERVAL, DMX_AUTO_BREAK, DMX_AUTO_MAB,
+  DMX_AUTO_DATA, DMX_AUTO_RESERVED, DMX_AUTO_RDM_TX, DMX_AUTO_RDM_WAIT,
+  DMX_AUTO_FAULT
+};
+
 struct dmx_auto_status_t {
+  dmx_auto_phase_t phase;
   uint32_t effective_us;
-  bool clamped;
+  uint64_t version, started, completed;
+  bool stopping, clamped, missed_refresh;
 };
 inline TickType_t pdMS_TO_TICKS(uint32_t ms) { return ms; }
 namespace dmx_test {
@@ -104,8 +112,21 @@ inline dmx_receive_result_t dmx_receive_dmx_into(dmx_port_t port, void *data, si
   std::copy_n(dmx_test::snapshot.begin(), std::min(capacity, size), static_cast<uint8_t *>(data));
   return DMX_RX_COPIED;
 }
+#define DMX_HAS_TX_IS_IDLE 1
+
+namespace dmx_test {
+inline bool fail_update = false;
+inline bool fail_stop = false;
+inline bool auto_fault = false;
+inline bool tx_failed = false;
+}
+
+inline bool dmx_tx_is_idle(dmx_port_t) {
+  return !dmx_test::busy && !dmx_test::running;
+}
+
 inline bool dmx_auto_start(dmx_port_t, const void *frame, size_t size, uint32_t, bool mixed) {
-  if (mixed || dmx_test::fail_start || dmx_test::running)
+  if (mixed || dmx_test::fail_start || dmx_test::running || dmx_test::busy)
     return false;
   const auto *bytes = static_cast<const uint8_t *>(frame);
   dmx_test::master.assign(bytes, bytes + size);
@@ -113,16 +134,21 @@ inline bool dmx_auto_start(dmx_port_t, const void *frame, size_t size, uint32_t,
   return true;
 }
 inline bool dmx_auto_update(dmx_port_t, size_t offset, const void *values, size_t count) {
-  if (!dmx_test::running || offset >= dmx_test::master.size() || count > dmx_test::master.size() - offset)
+  if (!dmx_test::running || dmx_test::fail_update || offset >= dmx_test::master.size() || count > dmx_test::master.size() - offset)
     return false;
   std::copy_n(static_cast<const uint8_t *>(values), count, dmx_test::master.begin() + offset);
   return true;
 }
 inline bool dmx_auto_status(dmx_port_t, dmx_auto_status_t *status) {
-  *status = {25000, false};
+  *status = {
+      dmx_test::running ? (dmx_test::auto_fault ? DMX_AUTO_FAULT : DMX_AUTO_INTERVAL) : DMX_AUTO_STOPPED,
+      25000, 0, 0, 0, false, false, false
+  };
   return true;
 }
 inline bool dmx_auto_stop(dmx_port_t, TickType_t) {
+  if (dmx_test::fail_stop)
+    return false;
   dmx_test::running = false;
   return true;
 }
@@ -133,7 +159,7 @@ inline size_t dmx_read(dmx_port_t, void *data, size_t size) {
 }
 inline bool dmx_wait_sent(dmx_port_t, TickType_t ticks) {
   dmx_test::wait_ticks = ticks;
-  return !dmx_test::busy;
+  return !dmx_test::busy && !dmx_test::tx_failed;
 }
 inline size_t dmx_write(dmx_port_t, const void *data, size_t size) {
   dmx_test::channel_one = static_cast<const uint8_t *>(data)[1];
@@ -141,6 +167,7 @@ inline size_t dmx_write(dmx_port_t, const void *data, size_t size) {
   return size;
 }
 inline size_t dmx_send_num(dmx_port_t, size_t size) {
+  dmx_test::tx_failed = false;
   dmx_test::sent++;
   dmx_test::sent_size = size;
   return size;

@@ -84,6 +84,9 @@ static_assert(
 class DMXHost : public ::testing::Test {
  protected:
   void SetUp() override {
+#ifdef USE_OTA_STATE_LISTENER
+    *ota::get_global_ota_callback() = ota::OTAGlobalCallback{};
+#endif
     this->previous_component_ = App.get_current_component();
     this->previous_source_ = App.get_current_source();
     this->previous_tick_ = App.get_loop_component_start_time();
@@ -95,6 +98,10 @@ class DMXHost : public ::testing::Test {
     dmx_test::fail_receive = false;
     dmx_test::running = false;
     dmx_test::fail_start = false;
+    dmx_test::fail_update = false;
+    dmx_test::fail_stop = false;
+    dmx_test::auto_fault = false;
+    dmx_test::tx_failed = false;
     dmx_test::master.clear();
     dmx_test::parameter_writes = 0;
     dmx_test::fail_parameter_write = false;
@@ -113,6 +120,9 @@ class DMXHost : public ::testing::Test {
   }
 
   void TearDown() override {
+#ifdef USE_OTA_STATE_LISTENER
+    *ota::get_global_ota_callback() = ota::OTAGlobalCallback{};
+#endif
     dmx_set_rx_ready_callback(dmx_test::callback_port, nullptr, nullptr);
     EXPECT_FALSE(test_rdm_mutex);
     dmx_test::parameters.clear();
@@ -455,7 +465,11 @@ TEST_F(DMXHost, TransmitRespectsIntervalAndRetriesBusyWithoutLosingChanges) {
   EXPECT_EQ(dmx_test::sent, 0);
   dmx_test::busy = true;
   this->tick(component, 25);
+  #ifdef DMX_HAS_TX_IS_IDLE
+  EXPECT_EQ(dmx_test::wait_ticks, UINT32_MAX);
+  #else
   EXPECT_EQ(dmx_test::wait_ticks, 0);
+  #endif
   EXPECT_EQ(dmx_test::sent, 0);
   EXPECT_EQ(dmx_test::written_size, 0);
   component.set_slot(1, 99);
@@ -598,5 +612,232 @@ TEST_F(DMXHost, AutonomousFirstFrameBatchAndShutdown) {
   EXPECT_FALSE(dmx_test::running);
   EXPECT_EQ(dmx_test::sent, 0);
 }
+TEST_F(DMXHost, AutonomousStartFailureAndRetry) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  dmx_test::fail_start = true;
+  component.set_slot(1, 41);
+  this->tick(component, 25);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 1);
+  EXPECT_EQ(dmx_test::channel_one, 41);
+
+  dmx_test::fail_start = false;
+  component.set_slot(1, 82);
+  this->tick(component, 1000);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::channel_one, 82);
+
+  this->tick(component, 1025);
+  ASSERT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::master[1], 82);
+
+  component.on_shutdown();
+  EXPECT_FALSE(dmx_test::running);
+}
+
+TEST_F(DMXHost, AutonomousUpdateFailureAndStopRetry) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+
+  dmx_test::fail_update = true;
+  dmx_test::fail_stop = true;
+  component.set_slot(1, 91);
+
+  this->tick(component, 50);
+  EXPECT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  component.set_slot(1, 92);
+  this->tick(component, 75);
+  EXPECT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  dmx_test::fail_stop = false;
+  dmx_test::fail_update = false;
+  dmx_test::tx_failed = true;
+
+  this->tick(component, 100);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 1);
+  EXPECT_EQ(dmx_test::channel_one, 92);
+
+  component.set_slot(1, 93);
+  this->tick(component, 1075);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::channel_one, 93);
+
+  this->tick(component, 1100);
+  ASSERT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::master[1], 93);
+
+  component.on_shutdown();
+  EXPECT_FALSE(dmx_test::running);
+}
+
+TEST_F(DMXHost, AutonomousDriverFaultRecovery) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+
+  dmx_test::auto_fault = true;
+  dmx_test::tx_failed = true;
+  this->tick(component, 50);
+
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 1);
+
+  dmx_test::auto_fault = false;
+  component.set_slot(1, 123);
+
+  this->tick(component, 1050);
+  ASSERT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::master[1], 123);
+
+  component.on_shutdown();
+  EXPECT_FALSE(dmx_test::running);
+}
+
+TEST_F(DMXHost, LegacyRecoversAfterTransmissionFailure) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(false);
+  component.setup();
+
+  component.set_slot(1, 64);
+  dmx_test::tx_failed = true;
+  dmx_test::busy = true;
+
+  this->tick(component, 25);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  dmx_test::busy = false;
+  this->tick(component, 50);
+  EXPECT_EQ(dmx_test::sent, 1);
+  EXPECT_EQ(dmx_test::channel_one, 64);
+  EXPECT_FALSE(dmx_test::tx_failed);
+}
+
+#ifdef USE_OTA_STATE_LISTENER
+TEST_F(DMXHost, AutonomousOTAPauseAndRecovery) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+
+  auto &dispatcher = *ota::get_global_ota_callback();
+
+  dmx_test::fail_stop = true;
+  dispatcher.notify_ota_state(ota::OTA_STARTED, 0, 0, nullptr);
+  EXPECT_TRUE(dmx_test::running);
+
+  component.set_slot(1, 123);
+  this->tick(component, 50);
+  EXPECT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  dmx_test::fail_stop = false;
+  this->tick(component, 75);
+  EXPECT_FALSE(dmx_test::running);
+
+  this->tick(component, 100);
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  dispatcher.notify_ota_state(ota::OTA_ABORT, 0, 0, nullptr);
+  this->tick(component, 125);
+  ASSERT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::master[1], 123);
+
+  dispatcher.notify_ota_state(ota::OTA_STARTED, 0, 0, nullptr);
+  EXPECT_FALSE(dmx_test::running);
+
+  component.set_slot(1, 234);
+  dispatcher.notify_ota_state(ota::OTA_ERROR, 0, 1, nullptr);
+  this->tick(component, 150);
+  ASSERT_TRUE(dmx_test::running);
+  EXPECT_EQ(dmx_test::master[1], 234);
+
+  component.on_shutdown();
+  EXPECT_FALSE(dmx_test::running);
+}
+
+TEST_F(DMXHost, AutonomousOTACompletedRemainsPaused) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+
+  auto &dispatcher = *ota::get_global_ota_callback();
+
+  dispatcher.notify_ota_state(ota::OTA_STARTED, 0, 0, nullptr);
+  EXPECT_FALSE(dmx_test::running);
+
+  dispatcher.notify_ota_state(ota::OTA_COMPLETED, 100, 0, nullptr);
+  component.set_slot(1, 200);
+
+  this->tick(component, 100);
+  this->tick(component, 2000);
+
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  component.on_shutdown();
+}
+#endif
+
+TEST_F(DMXHost, AutonomousShutdownStopRetry) {
+  DMXComponent component;
+  component.set_mode(DMXMode::DMX_MODE_TX);
+  component.set_rdm_enabled(false);
+  component.set_autonomous_tx(true);
+  component.setup();
+
+  this->tick(component, 25);
+  ASSERT_TRUE(dmx_test::running);
+
+  dmx_test::fail_stop = true;
+  component.on_shutdown();
+
+  EXPECT_TRUE(dmx_test::running);
+  EXPECT_FALSE(component.teardown());
+
+  this->tick(component, 100);
+  EXPECT_EQ(dmx_test::sent, 0);
+
+  dmx_test::fail_stop = false;
+  EXPECT_TRUE(component.teardown());
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_TRUE(component.teardown());
+
+  component.set_slot(1, 200);
+  this->tick(component, 2000);
+
+  EXPECT_FALSE(dmx_test::running);
+  EXPECT_EQ(dmx_test::sent, 0);
+}
+
 }  // namespace esphome::dmx::testing
 #endif

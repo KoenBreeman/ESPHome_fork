@@ -8,7 +8,7 @@ from tests.testing_helpers import ComponentManifestOverride
 
 
 def override_manifest(manifest: ComponentManifestOverride) -> None:
-    manifest.dependencies = ["sensor", "number"]
+    manifest.dependencies = ["sensor", "number", "ota"]
     manifest.auto_load = []
     manifest.multi_conf = False
     manifest.config_schema = cv.Schema({})
@@ -22,5 +22,9 @@ def override_manifest(manifest: ComponentManifestOverride) -> None:
         cg.add_define("USE_SENSOR")
         cg.add_define("USE_NUMBER")
         cg.add_define("USE_SENSOR_FILTER")
+        cg.add_define("USE_MD5")
+        cg.add_build_flag("-lcrypto")
+        cg.add_define("USE_OTA_STATE_LISTENER")
+        cg.add_define("ESPHOME_OTA_GLOBAL_LISTENER_COUNT", 1)
 
     manifest.to_code = to_code_testing
