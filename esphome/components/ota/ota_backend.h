@@ -107,6 +107,9 @@ class UpdateLock {
 
   /// Returns false if held elsewhere.
   bool try_acquire();
+  // Acquire for a new update and record its durable reservation. A failed
+  // callback cannot prove absence of a persistent record, so keep exclusion.
+  OTAResponseTypes acquire_with_reservation(bool (*reserve)(void *), void *ctx);
   void release();
   bool is_held() const { return this->held_; }
   /// Keep the lock set until reboot; is_held() becomes false.

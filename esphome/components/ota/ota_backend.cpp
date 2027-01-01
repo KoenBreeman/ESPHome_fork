@@ -79,6 +79,18 @@ bool UpdateLock::try_acquire() {
   return this->held_;
 }
 
+OTAResponseTypes UpdateLock::acquire_with_reservation(bool (*reserve)(void *), void *ctx) {
+  if (!reserve)
+    return OTA_RESPONSE_ERROR_UNKNOWN;
+  if (this->is_held() || !this->try_acquire())
+    return OTA_RESPONSE_ERROR_UPDATE_BUSY;
+  if (!reserve(ctx)) {
+    this->hold_until_reboot();
+    return OTA_RESPONSE_ERROR_UNKNOWN;
+  }
+  return OTA_RESPONSE_OK;
+}
+
 void UpdateLock::release() {
   if (!this->held_)
     return;

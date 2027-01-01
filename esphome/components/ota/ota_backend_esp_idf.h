@@ -29,6 +29,10 @@ void get_running_app_position(uint32_t &offset, size_t &size);
 class IDFOTABackend final {
  public:
   OTAResponseTypes begin(size_t image_size, ota::OTAType ota_type = ota::OTA_TYPE_UPDATE_APP);
+  // App updates only. Invoke the durable owner under the backend's update lock
+  // before opening a flash handle. A failed reservation is potentially durable.
+  OTAResponseTypes begin_with_reservation(size_t image_size, bool (*reserve)(void *), void *ctx);
+  void hold_update_until_reboot() { this->lock_.hold_until_reboot(); }
   void set_update_md5(const char *md5);
   OTAResponseTypes write(uint8_t *data, size_t len);
   OTAResponseTypes end();
@@ -70,6 +74,7 @@ class IDFOTABackend final {
 #endif
 
  private:
+  OTAResponseTypes begin_locked_(size_t image_size, ota::OTAType ota_type);
 #ifdef USE_OTA_BLOCK_ERASE_AHEAD
   OTAResponseTypes erase_ahead_(size_t len);
 #endif

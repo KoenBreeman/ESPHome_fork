@@ -22,6 +22,17 @@ std::unique_ptr<IDFOTABackend> make_ota_backend() { return make_unique<IDFOTABac
 OTAResponseTypes IDFOTABackend::begin(size_t image_size, ota::OTAType ota_type) {
   if (!this->lock_.try_acquire())
     return OTA_RESPONSE_ERROR_UPDATE_BUSY;
+  return this->begin_locked_(image_size, ota_type);
+}
+
+OTAResponseTypes IDFOTABackend::begin_with_reservation(size_t image_size, bool (*reserve)(void *), void *ctx) {
+  if (!image_size)
+    return OTA_RESPONSE_ERROR_UNKNOWN;
+  const auto admitted = this->lock_.acquire_with_reservation(reserve, ctx);
+  return admitted == OTA_RESPONSE_OK ? this->begin_locked_(image_size, ota::OTA_TYPE_UPDATE_APP) : admitted;
+}
+
+OTAResponseTypes IDFOTABackend::begin_locked_(size_t image_size, ota::OTAType ota_type) {
 #ifdef USE_OTA_PARTITIONS
   this->ota_type_ = ota_type;
   if (this->ota_type_ == ota::OTA_TYPE_UPDATE_PARTITION_TABLE) {

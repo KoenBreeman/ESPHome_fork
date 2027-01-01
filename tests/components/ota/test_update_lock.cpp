@@ -67,6 +67,34 @@ TEST(UpdateLock, HoldUntilRebootOutlivesHolder) {
   EXPECT_TRUE(next.try_acquire());
 }
 
+TEST(UpdateLock, DurableReservationIsExclusiveAndNotRetried) {
+  struct Owner {
+    unsigned calls{0};
+    bool durable{true};
+  } owner;
+  auto reserve = [](void *ctx) {
+    auto &request = *static_cast<Owner *>(ctx);
+    ++request.calls;
+    EXPECT_TRUE(UpdateLock::any_held());
+    UpdateLock competitor;
+    EXPECT_FALSE(competitor.try_acquire());
+    return request.durable;
+  };
+  UpdateLock first, next;
+  ASSERT_EQ(first.acquire_with_reservation(reserve, &owner), OTA_RESPONSE_OK);
+  EXPECT_EQ(first.acquire_with_reservation(reserve, &owner), OTA_RESPONSE_ERROR_UPDATE_BUSY);
+  EXPECT_EQ(next.acquire_with_reservation(reserve, &owner), OTA_RESPONSE_ERROR_UPDATE_BUSY);
+  EXPECT_EQ(owner.calls, 1u);
+  first.release();
+  owner.durable = false;
+  EXPECT_EQ(next.acquire_with_reservation(reserve, &owner), OTA_RESPONSE_ERROR_UNKNOWN);
+  EXPECT_FALSE(next.is_held());
+  EXPECT_TRUE(UpdateLock::any_held());
+  EXPECT_EQ(first.acquire_with_reservation(reserve, &owner), OTA_RESPONSE_ERROR_UPDATE_BUSY);
+  EXPECT_EQ(owner.calls, 2u);
+  TestUpdateLock::force_release();
+}
+
 TEST(UpdateLock, SecondBackendBeginIsBusy) {
   auto first = make_ota_backend();
   auto second = make_ota_backend();
