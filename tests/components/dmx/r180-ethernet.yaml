@@ -1,0 +1,14 @@
+packages:
+  responder: !include r138-on.yaml
+  lan: !include ../ethernet/common-lan8720.yaml
+esphome:
+  name: dmx-r180-ethernet
+wifi: !remove
+logger: {}
+dmx:
+  id: dmx_bus
+  rdm_network:
+    interface: ethernet
+    interface_id: 2
+    hardware_type: 6
+    interface_label: Ethernet

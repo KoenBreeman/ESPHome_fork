@@ -11,6 +11,7 @@ import esphome.final_validate as fv
 from . import (
     CONF_DMX_ID,
     CONF_MODE,
+    CONF_RESOLUTION,
     MODE_RX,
     MODE_TX,
     TX_NUMBER_PUBLISHER,
@@ -18,6 +19,8 @@ from . import (
     DMXComponent,
     register_channel_claims,
     validate_unique_channels,
+    validate_word_channel,
+    word_resolution,
 )
 
 DEPENDENCIES = ["dmx"]
@@ -34,6 +37,7 @@ CHANNEL_SCHEMA = number.number_schema(
 ).extend(
     {
         cv.Required(CONF_CHANNEL): cv.int_range(min=1, max=512),
+        cv.Optional(CONF_RESOLUTION): cv.one_of(8, 16, int=True),
     }
 )
 
@@ -47,11 +51,9 @@ CONFIG_SCHEMA = cv.Schema(
 
 def _number_channel_claims(config):
     return [
-        (
-            channel_config[CONF_CHANNEL],
-            [CONF_CHANNELS, index, CONF_CHANNEL],
-        )
+        (channel_config[CONF_CHANNEL] + offset, [CONF_CHANNELS, index, CONF_CHANNEL])
         for index, channel_config in enumerate(config[CONF_CHANNELS])
+        for offset in range(2 if word_resolution(channel_config) else 1)
     ]
 
 
@@ -67,6 +69,8 @@ def _final_validate(config):
             [CONF_DMX_ID],
         )
 
+    for ch in config[CONF_CHANNELS]:
+        validate_word_channel(ch, CONF_CHANNEL)
     return config
 
 
@@ -88,16 +92,20 @@ async def to_code(config):
     for channel_config in config[CONF_CHANNELS]:
         channel = channel_config[CONF_CHANNEL]
 
+        word = word_resolution(channel_config)
+        if word:
+            cg.add_define("USE_DMX_WORD_TX")
         number_var = await numbers.create(
             channel_config,
             None,
-            apply=f"set_slot({channel}, roundf(value))",
+            apply=f"set_word({channel}, value)" if word else f"set_slot({channel}, roundf(value))",
             publish="after",
             min_value=0,
-            max_value=255,
+            max_value=65535 if word else 255,
             step=1,
         )
 
-        TX_NUMBER_PUBLISHER.add(
-            parent, parent_ref(number_var).publish_state(TX_VALUES[channel])
-        )
+        value = TX_VALUES[channel]
+        if word:
+            value = value * 256 + TX_VALUES[channel + 1]
+        TX_NUMBER_PUBLISHER.add(parent, parent_ref(number_var).publish_state(value))

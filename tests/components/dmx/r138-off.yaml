@@ -1,0 +1,8 @@
+esphome:
+  name: dmx-r138-off
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+packages:
+  receiver: !include test.esp32-idf.yaml

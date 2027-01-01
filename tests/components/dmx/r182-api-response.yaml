@@ -1,0 +1,58 @@
+packages:
+  gateway: !include r176-gateway.yaml
+esphome:
+  name: dmx-r182-api-response
+wifi:
+  ssid: "r182-lab-fixture"
+  password: "dummy-r182-only"
+network: {}
+dmx:
+  id: downstream_dmx
+  rdm_controller:
+    id: gateway_controller
+
+api:
+  id: gateway_api
+  actions:
+    - action: read_downstream_address
+      supports_response: only
+      then:
+        - if:
+            condition:
+              lambda: |-
+                static esphome::dmx::DMXStaticController::GatewayIngress ingress;
+                static uint64_t last_token = 0;
+                static uint32_t active_call = 0;
+                if (!call_id || ingress.pending() || last_token == UINT64_MAX)
+                  return false;
+                auto complete = [](void *ctx, uint64_t, uint64_t, uint16_t, uint64_t,
+                                   uint16_t, uint16_t, v51_tx_state_t state, uint16_t nack,
+                                   const uint8_t *pd, size_t size) {
+                  const auto response_call = *static_cast<const uint32_t *>(ctx);
+                  const bool ok = state == V51_OK && size == 2;
+                  id(gateway_api).send_action_response_json(
+                      response_call, ok, ok ? esphome::StringRef() :
+                          esphome::StringRef::from_lit("Downstream read failed"),
+                      [&](JsonObject root) {
+                        if (ok)
+                          root["address"] = (unsigned(pd[0]) << 8) | pd[1];
+                        root["state"] = int(state);
+                        root["nack"] = nack;
+                      });
+                  id(gateway_api).unregister_active_action_call(response_call);
+                  return true;
+                };
+                const auto token = last_token + 1;
+                if (!id(gateway_controller).forward_read(ingress, token, 1, 0x000100000001ULL,
+                                                         0, 0x00f0, complete, &active_call))
+                  return false;
+                last_token = token;
+                active_call = call_id;
+                return true;
+            else:
+              - api.respond:
+                  success: false
+                  error_message: "Downstream read not admitted"
+                  data: |-
+                    root["admitted"] = false;
+              - lambda: id(gateway_api).unregister_active_action_call(call_id);

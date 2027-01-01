@@ -1,0 +1,44 @@
+packages:
+  gateway: !include r176-gateway.yaml
+esphome:
+  name: dmx-r179-api-ingress
+wifi:
+  ssid: "r179-lab-fixture"
+  password: "dummy-r179-only"
+network: {}
+dmx:
+  id: downstream_dmx
+  rdm_controller:
+    id: gateway_controller
+
+text_sensor:
+  - platform: template
+    id: gateway_result
+    name: Gateway read result
+    update_interval: never
+
+api:
+  actions:
+    - action: read_downstream_address
+      variables:
+        request_id: int
+      then:
+        - lambda: |-
+            static esphome::dmx::DMXStaticController::GatewayIngress ingress;
+            auto complete = [](void *, uint64_t token, uint64_t, uint16_t, uint64_t,
+                               uint16_t, uint16_t, v51_tx_state_t state, uint16_t,
+                               const uint8_t *pd, size_t size) {
+              std::string result = std::to_string(token) + ":";
+              if (state == V51_OK && size == 2) {
+                result += std::to_string((unsigned(pd[0]) << 8) | pd[1]);
+              } else {
+                result += "terminal:" + std::to_string(int(state));
+              }
+              id(gateway_result).publish_state(result);
+              return true;
+            };
+            if (request_id <= 0 ||
+                !id(gateway_controller).forward_read(ingress, request_id, 1, 0x000100000001ULL,
+                                                      0, 0x00f0, complete, nullptr)) {
+              id(gateway_result).publish_state(std::to_string(request_id) + ":not_admitted");
+            }

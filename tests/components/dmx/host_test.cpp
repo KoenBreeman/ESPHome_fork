@@ -24,6 +24,18 @@ static constexpr unsigned DMX_TEST_IDLE_PRIORITY = 0;
 #define pdPASS DMX_TEST_RTOS_SUCCESS
 #define portMAX_DELAY DMX_TEST_MAX_DELAY
 #define tskIDLE_PRIORITY DMX_TEST_IDLE_PRIORITY
+#ifdef DMX_HOST_COMMIT_TEST
+extern "C" {
+void native_commit_start();
+void native_commit_write(uint8_t value);
+unsigned native_commit_attempts();
+unsigned native_commit_last();
+unsigned native_commit_value();
+unsigned native_commit_staged();
+void native_commit_recover();
+void native_commit_end();
+}
+#endif
 #define USE_ESP32
 #define Application DMXTestApplication
 #undef DMX_STATIC_SENSOR_COUNT
@@ -34,6 +46,10 @@ static constexpr size_t TEST_DYNAMIC_SENSOR_COUNT = 1;
 #define DMX_DYNAMIC_SENSOR_COUNT TEST_DYNAMIC_SENSOR_COUNT
 // NOLINTNEXTLINE(bugprone-suspicious-include): exercise the production component against driver doubles.
 #include "esphome/components/dmx/dmx.cpp"
+#include "esphome/components/dmx/dmx_identify.h"
+#ifdef DMX_HOST_IDENTIFY_TEST
+#include "esphome/core/base_automation.h"
+#endif
 #undef tskIDLE_PRIORITY
 #undef portMAX_DELAY
 #undef pdPASS
@@ -44,6 +60,17 @@ static constexpr size_t TEST_DYNAMIC_SENSOR_COUNT = 1;
 #undef DMX_DYNAMIC_SENSOR_COUNT
 
 namespace esphome::dmx::testing {
+
+#ifdef DMX_HOST_IDENTIFY_TEST
+extern "C" {
+v51_identify_binding_t *native_identify_begin();
+bool native_identify_set(bool active);
+bool native_identify_timeout();
+bool native_identify_get();
+bool native_identify_unlocked();
+void native_identify_end();
+}
+#endif
 
 class RelayAction : public Action<float> {
  public:
@@ -255,6 +282,170 @@ TEST_F(DMXHost, ShortFrameKeepsTrailingValueWithoutRefreshingItsFilter) {
   this->filter_tick(filter, millis());
   EXPECT_FLOAT_EQ(second.state, -9);
 }
+
+#ifdef DMX_HOST_COMMIT_TEST
+TEST_F(DMXHost, NativeCommitUsesComponentInterval) {
+  native_commit_start();
+  DMXComponent component;
+  component.set_uart_num(0);
+  component.set_rdm_enabled(true);
+  component.set_rdm_unit_number(0);
+  component.call();
+  EXPECT_TRUE(component.is_ready());
+  if (component.is_ready()) {
+    native_commit_write(7);
+    const auto wait_for_attempt = [](unsigned target) {
+      const auto start = millis();
+      while (native_commit_attempts() < target && millis() - start < 8000) {
+        App.scheduler.call(millis());
+        delay(10);
+      }
+    };
+    wait_for_attempt(1);
+    EXPECT_EQ(native_commit_attempts(), 1u);
+    EXPECT_EQ(native_commit_last(), 7u);
+    EXPECT_EQ(native_commit_staged(), 1u);
+    native_commit_write(18);
+    EXPECT_EQ(native_commit_value(), 18u);
+    native_commit_recover();
+    wait_for_attempt(2);
+    EXPECT_EQ(native_commit_attempts(), 2u);
+    EXPECT_EQ(native_commit_last(), 18u);
+    EXPECT_EQ(native_commit_staged(), 0u);
+    const auto start = millis();
+    while (millis() - start < 5500) {
+      App.scheduler.call(millis());
+      delay(10);
+    }
+    EXPECT_EQ(native_commit_attempts(), 2u);
+  }
+  component.on_shutdown();
+  native_commit_end();
+}
+#endif
+
+#ifdef DMX_HOST_IDENTIFY_TEST
+TEST_F(DMXHost, RegisteredIdentifyConfirmsThroughAutomationAction) {
+  class IdentifyComponent : public DMXComponent {
+   public:
+    void dispatch_ready() {
+      this->rdm_update_pending_.store(true);
+      this->loop();
+    }
+  } component;
+  native_identify_begin();
+  struct NativeCleanup {
+    ~NativeCleanup() { native_identify_end(); }
+  } cleanup;
+  component.set_uart_num(0);
+  component.set_rdm_enabled(true);
+  DMXIdentifyTrigger trigger(&component, false);
+  Automation<bool, DMXIdentifyRequest> automation(&trigger);
+  DMXIdentifyConfirmAction<bool, DMXIdentifyRequest> confirm(&component);
+  confirm.set_request([](bool, DMXIdentifyRequest request) { return request; });
+  confirm.set_result(V51_IDENTIFY_RESULT_SUCCESS);
+  automation.add_actions({&confirm});
+  DMXIdentifyAutomationOwner<1> owner;
+  owner.set_target(0, 0, &trigger);
+  owner.install(&component, 100, false);
+  component.call();
+  ASSERT_TRUE(component.is_ready());
+  ASSERT_TRUE(native_identify_set(true));
+  EXPECT_FALSE(native_identify_get());
+  component.dispatch_ready();
+  EXPECT_TRUE(native_identify_get());
+
+  // An in-flight automation delay must not run its next action on shutdown.
+  Automation<bool, DMXIdentifyRequest> delayed(&trigger);
+  DelayAction<bool, DMXIdentifyRequest> wait;
+  wait.set_delay([](bool, DMXIdentifyRequest) -> uint32_t { return 1; });
+  unsigned late_calls = 0;
+  LambdaAction<bool, DMXIdentifyRequest> late(
+      [&late_calls](bool, DMXIdentifyRequest) { ++late_calls; });
+  delayed.add_actions({&wait, &late});
+  ASSERT_TRUE(native_identify_set(false));
+  component.dispatch_ready();
+  ASSERT_TRUE(trigger.is_action_running());
+  component.on_shutdown();
+  EXPECT_FALSE(trigger.is_action_running());
+  delay(2);
+  App.scheduler.call(millis());
+  EXPECT_EQ(late_calls, 0u);
+}
+
+TEST_F(DMXHost, RegisteredIdentifyRunsActionAndSchedulerInApplicationContext) {
+  class IdentifyComponent : public DMXComponent {
+   public:
+    void dispatch_ready() {
+      this->rdm_update_pending_.store(true);
+      this->loop();
+    }
+  };
+  struct Output {
+    RelayAction action;
+    v51_identify_op_id_t deferred{};
+    bool reject{false};
+  } output;
+  auto *binding = native_identify_begin();
+  struct NativeCleanup {
+    ~NativeCleanup() { native_identify_end(); }
+  } cleanup;
+  const DMXComponent::IdentifyAction action{
+      0, &output, [](void *ctx, const v51_identify_op_t &work) {
+        EXPECT_TRUE(native_identify_unlocked());
+        EXPECT_FALSE(test_rdm_mutex);
+        auto &out = *static_cast<Output *>(ctx);
+        if (out.reject)
+          return DMXComponent::IdentifyResult::REJECTED;
+        if (work.active) {
+          out.deferred = work.identity;
+          return DMXComponent::IdentifyResult::DEFERRED;
+        }
+        out.action.play(0.0f);
+        return DMXComponent::IdentifyResult::SUCCESS;
+      }};
+  IdentifyComponent component;
+  component.set_uart_num(0);
+  component.set_rdm_enabled(true);
+  ASSERT_TRUE(component.set_rdm_identify(binding, &action, 1, true));
+  component.call();
+  ASSERT_TRUE(component.is_ready());
+  ASSERT_TRUE(native_identify_timeout());
+  output.reject = true;
+  ASSERT_TRUE(native_identify_set(true));
+  component.dispatch_ready();
+  EXPECT_FALSE(native_identify_get());
+  EXPECT_EQ(output.action.calls, 0u);
+  output.reject = false;
+  ASSERT_TRUE(native_identify_set(true));
+  EXPECT_EQ(output.action.calls, 0u);
+  component.dispatch_ready();
+  EXPECT_FALSE(native_identify_get());
+  ASSERT_NE(output.deferred.id, 0u);
+  auto stale = output.deferred;
+  ++stale.generation;
+  EXPECT_FALSE(component.confirm_rdm_identify_action(stale, V51_IDENTIFY_RESULT_SUCCESS));
+  output.action.play(255.0f);
+  ASSERT_TRUE(component.confirm_rdm_identify_action(output.deferred, V51_IDENTIFY_RESULT_SUCCESS));
+  EXPECT_FALSE(component.confirm_rdm_identify_action(output.deferred, V51_IDENTIFY_RESULT_SUCCESS));
+  App.scheduler.call(millis());
+  EXPECT_TRUE(native_identify_get());
+  EXPECT_TRUE(output.action.state);
+  EXPECT_EQ(output.action.calls, 1u);
+  const auto started = millis();
+  while (output.action.calls < 2 && millis() - started < 2500) {
+    App.scheduler.call(millis());
+    delay(5);
+  }
+  EXPECT_EQ(output.action.calls, 2u);
+  EXPECT_FALSE(native_identify_get());
+  EXPECT_FALSE(output.action.state);
+  component.on_shutdown();
+  EXPECT_FALSE(native_identify_set(true));
+  App.scheduler.call(millis());
+  EXPECT_EQ(output.action.calls, 2u);
+}
+#endif
 
 TEST_F(DMXHost, SelectionChangeUsesCachedChannelWithoutFrame) {
   DMXComponent component;

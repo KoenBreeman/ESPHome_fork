@@ -1,0 +1,30 @@
+esphome:
+  build_flags:
+    - -DESP_DMX_V51_SESSION
+    - -DESP_DMX_V51_OWNER
+    - -DESP_DMX_V52_NETWORK
+    - -DESP_DMX_V53_OTA
+    - -DESP_DMX_V54_ROUTE
+  name: dmx-r138-on
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+packages:
+  receiver: !include test.esp32-idf.yaml
+# Compile-only fixture. No operational credentials.
+wifi:
+  ssid: "r138-lab-fixture"
+  password: "dummy-r138-only"
+network: {}
+dmx:
+  id: dmx_bus
+  mode: rx
+  rdm: true
+  rdm_network:
+    interface: wifi
+    interface_id: 1
+    hardware_type: 71
+    interface_label: "WiFi STA"
+ota:
+  - platform: esphome

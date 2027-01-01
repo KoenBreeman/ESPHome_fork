@@ -15,10 +15,15 @@ from esphome.types import ConfigType
 from . import (
     CONF_DMX_ID,
     CONF_MODE,
+    CONF_RDM,
+    CONF_RESOLUTION,
     MODE_RX,
     DMXComponent,
     dmx_ns,
     register_channel_sensor,
+    register_word_sensor,
+    validate_word_channel,
+    word_resolution,
     register_dynamic_channel_sensor,
 )
 
@@ -45,6 +50,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(CONF_DMX_ID): cv.use_id(DMXComponent),
             cv.Optional(CONF_CHANNEL): CHANNEL_RANGE,
+            cv.Optional(CONF_RESOLUTION): cv.one_of(8, 16, int=True),
             cv.Optional(CONF_DYNAMIC_CHANNEL): DYNAMIC_CHANNEL_SCHEMA,
         }
     ),
@@ -58,6 +64,11 @@ def _final_validate(config: ConfigType) -> ConfigType:
     if hub_config.get(CONF_MODE, MODE_RX) != MODE_RX:
         raise cv.Invalid("dmx sensor requires hub mode 'rx', not 'tx'")
 
+    if CONF_CHANNEL in config:
+        validate_word_channel(config, CONF_CHANNEL)
+    elif word_resolution(config) and config[CONF_DYNAMIC_CHANNEL][CONF_INITIAL_VALUE] >= 512:
+        raise cv.Invalid("16-bit DMX requires coarse channel 1–511", [CONF_DYNAMIC_CHANNEL, CONF_INITIAL_VALUE])
+
     return config
 
 
@@ -69,7 +80,10 @@ async def to_code(config: ConfigType) -> None:
     parent = await cg.get_variable(config[CONF_DMX_ID])
 
     if CONF_CHANNEL in config:
-        cg.add(register_channel_sensor(parent, config[CONF_CHANNEL], var))
+        if word_resolution(config):
+            cg.add(register_word_sensor(parent, config[CONF_CHANNEL], var))
+        else:
+            cg.add(register_channel_sensor(parent, config[CONF_CHANNEL], var))
     else:
         dynamic = config[CONF_DYNAMIC_CHANNEL]
         channel_number = await number.new_number(
@@ -77,8 +91,11 @@ async def to_code(config: ConfigType) -> None:
             parent,
             dynamic[CONF_INITIAL_VALUE],
             dynamic[CONF_RESTORE_VALUE],
+            word_resolution(config),
             min_value=1,
-            max_value=512,
+            max_value=511 if word_resolution(config) else 512,
             step=1,
         )
+        if word_resolution(config):
+            cg.add_define("USE_DMX_DYNAMIC_WORD_RX")
         cg.add(register_dynamic_channel_sensor(parent, channel_number, var))

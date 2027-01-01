@@ -28,8 +28,12 @@ struct rdm_parameter_definition_t {
 };
 enum {
   RDM_SUB_DEVICE_ROOT = 0,
+  // Constants from esp_dmx src/rdm/include/types.h used by the existing capacity assertions.
+  RDM_SUB_DEVICE_MAX = 513,
+  RDM_PID_MANUFACTURER_SPECIFIC_END = 0xffdf,
   RDM_SUB_DEVICE_ALL = 0xffff,
   RDM_PID_SUPPORTED_PARAMETERS = 0x0050,
+  RDM_PID_IDENTIFY_DEVICE = 0x1000,
   RDM_PRODUCT_CATEGORY_DATA = 0x0800,
   RDM_CC_GET = 1,
   RDM_CC_GET_SET = 3,
@@ -45,6 +49,9 @@ enum {
   DMX_PARAMETER_TYPE_DYNAMIC = 1,
   DMX_PARAMETER_TYPE_STATIC = 3,
 };
+#ifdef DMX_HOST_IDENTIFY_TEST
+extern "C" bool rdm_subdevice_parameter_clone(dmx_port_t, rdm_sub_device_t, rdm_pid_t);
+#endif
 #define DMX_HAS_TRY_SNAPSHOT
 struct dmx_parameter_snapshot_item_t {
   rdm_sub_device_t sub_device;

@@ -1,0 +1,24 @@
+esphome:
+  name: dmx-r176-gateway
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+dmx:
+  id: downstream_dmx
+  mode: tx
+  tx_pin: GPIO17
+  rx_pin: GPIO18
+  rts_pin: GPIO16
+  rdm_controller:
+    inventory_capacity: 2
+    wire_cost_us: 1000
+    discovery_cost_us: 1000
+    downstream_inventory:
+      endpoint: 1
+      responder_count:
+        name: Downstream responders
+    entities:
+      - type: address_sensor
+        name: Downstream address
+        uid: "0001:00000001"

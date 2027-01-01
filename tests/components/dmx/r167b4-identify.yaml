@@ -1,0 +1,28 @@
+esphome:
+  name: dmx-r167b4-identify
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    components:
+      - name: esp_dmx
+        path: ${esp_dmx_source}
+packages:
+  receiver: !include test.esp32-idf.yaml
+dmx:
+  id: dmx_bus
+  rdm_identify:
+    enable_timeout: true
+    targets:
+      - sub_device: 1
+        on_request:
+          - dmx.identify.confirm:
+              dmx_id: dmx_bus
+              request: !lambda return request;
+              result: rejected
+      - sub_device: 0
+        on_request:
+          - dmx.identify.confirm:
+              dmx_id: dmx_bus
+              request: !lambda return request;
+              result: success
