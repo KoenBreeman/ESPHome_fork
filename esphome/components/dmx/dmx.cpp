@@ -624,7 +624,7 @@ void DMXComponent::setup() {
 
   dmx_config_t config = DMX_CONFIG_DEFAULT;
   // Apply the YAML RDM choice before the driver enables UART interrupts.
-  config.rx_dmx_only = true;
+  config.rx_dmx_only = this->mode_ != DMXMode::DMX_MODE_CONTROLLER;
 
 #ifdef ESPHOME_DMX_HAS_RDM
   if (this->mode_ == DMXMode::DMX_MODE_RX && this->rdm_enabled_) {
@@ -714,8 +714,54 @@ void DMXComponent::setup() {
 #endif
 }
 
+#ifdef USE_DMX_LEGACY_CONTROLLER
+void DMXComponent::legacy_publish_(void *ctx, bool identify, uint16_t value) {
+  auto *hub = static_cast<DMXComponent *>(ctx);
+  if (identify) {
+#ifdef USE_SWITCH
+    if (hub->legacy_switch_ != nullptr)
+      hub->legacy_switch_->publish_state(value != 0);
+#endif
+  } else {
+#ifdef USE_SENSOR
+    if (hub->legacy_sensor_ != nullptr)
+      hub->legacy_sensor_->publish_state(value);
+#endif
+#ifdef USE_NUMBER
+    if (hub->legacy_number_ != nullptr)
+      hub->legacy_number_->publish_state(value);
+#endif
+  }
+}
+
+#ifdef USE_NUMBER
+void DMXLegacyAddressNumber::control(float value) {
+  if (!std::isfinite(value) || value < 1 || value > 512 || std::floor(value) != value ||
+      this->parent_ == nullptr || !this->parent_->legacy_write(false, static_cast<uint16_t>(value)))
+    ESP_LOGW(TAG, "RDM address SET not admitted");
+}
+#endif
+#ifdef USE_SWITCH
+void DMXLegacyIdentifySwitch::write_state(bool state) {
+  if (this->parent_ == nullptr || !this->parent_->legacy_write(true, state ? 1 : 0))
+    ESP_LOGW(TAG, "RDM identify SET not admitted");
+}
+#endif
+#endif
+
 void DMXComponent::loop() {
   const uint32_t now = App.get_loop_component_start_time();
+
+#ifdef USE_DMX_LEGACY_CONTROLLER
+  if (this->mode_ == DMXMode::DMX_MODE_CONTROLLER) {
+    if (!this->legacy_.fault()) {
+      this->legacy_.service(this->dmx_port_, now);
+      if (this->legacy_.fault())
+        ESP_LOGE(TAG, "RDM maintenance controller stopped; verify remote state and queue before restart");
+    }
+    return;
+  }
+#endif
 
   // RX mode: receive DMX.
   if (this->mode_ == DMXMode::DMX_MODE_RX) {
@@ -1025,7 +1071,9 @@ void DMXComponent::on_ota_global_state(ota::OTAState state, float progress, uint
 void DMXComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "DMX Hub:");
   ESP_LOGCONFIG(TAG, "  UART: %d", this->uart_num_);
-  ESP_LOGCONFIG(TAG, "  Mode: %s", this->mode_ == DMXMode::DMX_MODE_RX ? LOG_STR_LITERAL("RX") : LOG_STR_LITERAL("TX"));
+  ESP_LOGCONFIG(TAG, "  Mode: %s",
+                this->mode_ == DMXMode::DMX_MODE_RX ? LOG_STR_LITERAL("RX") :
+                this->mode_ == DMXMode::DMX_MODE_TX ? LOG_STR_LITERAL("TX") : LOG_STR_LITERAL("RDM controller"));
   ESP_LOGCONFIG(TAG, "  TX Pin: GPIO%d", this->tx_pin_);
   ESP_LOGCONFIG(TAG, "  RX Pin: GPIO%d", this->rx_pin_);
 

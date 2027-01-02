@@ -2,7 +2,7 @@ import logging
 
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import logger, ota, uart
+from esphome.components import logger, number, ota, sensor, switch, uart
 from esphome.components.const import CONF_RTS_PIN
 from esphome.components.esp32 import add_idf_component
 from esphome.config_helpers import filter_source_files_from_defines
@@ -25,23 +25,76 @@ CONF_RDM = "rdm"
 CONF_AUTONOMOUS_TX = "autonomous_tx"
 
 DEPENDENCIES = ["esp32"]
-AUTO_LOAD = ["uart"]
+def AUTO_LOAD(config):
+    loads = ["uart"]
+    configs = config if isinstance(config, list) else [config]
+    for item in configs:
+        controller = item.get("legacy_controller", {})
+        for key, domain in (
+            ("address_sensor", "sensor"),
+            ("address_number", "number"),
+            ("identify_switch", "switch"),
+        ):
+            if key in controller and domain not in loads:
+                loads.append(domain)
+    return loads
+
 MULTI_CONF = True
 DOMAIN = "dmx"
 _LOGGER = logging.getLogger(__name__)
 
 MODE_RX = "rx"
 MODE_TX = "tx"
+MODE_CONTROLLER = "rdm_controller"
 
 dmx_ns = cg.esphome_ns.namespace("dmx")
 DMXComponent = dmx_ns.class_("DMXComponent", cg.Component)
 DMXMode = dmx_ns.enum("DMXMode", is_class=True)
+DMXLegacyAddressNumber = dmx_ns.class_("DMXLegacyAddressNumber", number.Number)
+DMXLegacyIdentifySwitch = dmx_ns.class_("DMXLegacyIdentifySwitch", switch.Switch)
+
+
+def _legacy_uid(value):
+    value = cv.string_strict(value)
+    try:
+        manufacturer, device = value.split(":")
+        if len(manufacturer) != 4 or len(device) != 8 or any(
+            c not in "0123456789abcdefABCDEF" for c in manufacturer + device
+        ):
+            raise ValueError
+        uid = int(manufacturer + device, 16)
+    except ValueError as exc:
+        raise cv.Invalid("UID must be XXXX:XXXXXXXX in hexadecimal") from exc
+    if uid >> 32 in (0, 0xFFFF) or uid & 0xFFFFFFFF == 0xFFFFFFFF:
+        raise cv.Invalid("Controller UID must be unicast")
+    return uid
+
+
+def _legacy_period(value):
+    value = cv.positive_time_period_milliseconds(value)
+    if not 250 <= value.total_milliseconds <= 60000:
+        raise cv.Invalid("Controller interval must be 250ms..60s")
+    return value
+
+
+_LEGACY_SCHEMA = cv.Schema({
+    cv.Required("uid"): _legacy_uid,
+    cv.Optional("sub_device", default=0): cv.int_range(min=0, max=512),
+    cv.Optional("request_interval", default="1s"): _legacy_period,
+    cv.Optional("address_sensor"): sensor.sensor_schema(sensor.Sensor, accuracy_decimals=0),
+    cv.Optional("address_number"): number.number_schema(DMXLegacyAddressNumber),
+    cv.Optional("identify_switch"): switch.switch_schema(
+        DMXLegacyIdentifySwitch, block_inverted=True, default_restore_mode="DISABLED"
+    ),
+})
+
 
 FILTER_SOURCE_FILES = filter_source_files_from_defines({"dmx_light.cpp": "USE_LIGHT"})
 
 MODE_TO_ENUM = {
     MODE_RX: DMXMode.DMX_MODE_RX,
     MODE_TX: DMXMode.DMX_MODE_TX,
+    MODE_CONTROLLER: DMXMode.DMX_MODE_CONTROLLER,
 }
 
 register_channel_sensor = cg.slot_list(
@@ -117,7 +170,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_RTS_PIN): pins.internal_gpio_pin_number,
         cv.Optional(CONF_UART_NUM, default=1): cv.int_range(min=0, max=2),
         cv.Optional(CONF_MODE, default=MODE_RX): cv.one_of(
-            MODE_RX, MODE_TX, lower=True
+            MODE_RX, MODE_TX, MODE_CONTROLLER, lower=True
         ),
         cv.Optional(
             CONF_TX_INTERVAL, default="25ms"
@@ -125,6 +178,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_TIMEOUT): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_AUTONOMOUS_TX, default=False): cv.boolean,
         cv.Optional(CONF_RDM): cv.boolean,
+        cv.Optional("legacy_controller"): _LEGACY_SCHEMA,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -138,10 +192,25 @@ def _final_validate(config) -> None:
     mode = config[CONF_MODE]
     if mode != MODE_TX and config.get(CONF_AUTONOMOUS_TX, False):
         raise cv.Invalid("Autonomous TX requires TX mode", [CONF_AUTONOMOUS_TX])
-    if mode == MODE_TX and config.get(CONF_RDM, False):
+    if mode != MODE_RX and config.get(CONF_RDM, False):
         raise cv.Invalid("RDM is only supported in RX mode", [CONF_RDM])
 
-    if mode == MODE_TX and CONF_RTS_PIN not in config:
+    controller = config.get("legacy_controller")
+    if (mode == MODE_CONTROLLER) != (controller is not None):
+        raise cv.Invalid("legacy_controller requires mode: rdm_controller and vice versa", ["legacy_controller"])
+    if controller is not None:
+        if not any(k in controller for k in ("address_sensor", "address_number", "identify_switch")):
+            raise cv.Invalid("At least one controller entity is required", ["legacy_controller"])
+        if CONF_TIMEOUT in config:
+            raise cv.Invalid("RX timeout is not applicable to controller mode", [CONF_TIMEOUT])
+        if "identify_switch" in controller and (
+            str(controller["identify_switch"].get("restore_mode")) != "DISABLED"
+            or "initial_state" in controller["identify_switch"]
+            or "restore_state" in controller["identify_switch"]
+        ):
+            raise cv.Invalid("Remote identify switch must not restore a local state", ["legacy_controller", "identify_switch"])
+
+    if mode in (MODE_TX, MODE_CONTROLLER) and CONF_RTS_PIN not in config:
         _LOGGER.warning(
             "dmx: transmitter mode without rts_pin — direction is controlled by "
             "the transceiver (OK for M5 Unit DMX; boards with DE/RE should set rts_pin)"
@@ -184,6 +253,27 @@ async def to_code(config):
     if timeout := config.get(CONF_TIMEOUT):
         cg.add(var.set_rx_timeout(timeout.total_milliseconds))
     cg.add(var.set_rdm_enabled(config.get(CONF_RDM, config[CONF_MODE] == MODE_RX)))
+
+    if controller := config.get("legacy_controller"):
+        cg.add_define("USE_DMX_LEGACY_CONTROLLER")
+        uid = controller["uid"]
+        cg.add(var.configure_legacy_controller(
+            uid >> 32, uid & 0xFFFFFFFF, controller["sub_device"],
+            controller["request_interval"].total_milliseconds,
+            "address_sensor" in controller or "address_number" in controller,
+            "identify_switch" in controller,
+        ))
+        if "address_sensor" in controller:
+            entity = await sensor.new_sensor(controller["address_sensor"])
+            cg.add(var.set_legacy_address_sensor(entity))
+        if "address_number" in controller:
+            entity = await number.new_number(controller["address_number"], min_value=1, max_value=512, step=1)
+            cg.add(entity.set_parent(var))
+            cg.add(var.set_legacy_address_number(entity))
+        if "identify_switch" in controller:
+            entity = await switch.new_switch(controller["identify_switch"])
+            cg.add(entity.set_parent(var))
+            cg.add(var.set_legacy_identify_switch(entity))
 
     add_idf_component(
         name="esp_dmx",

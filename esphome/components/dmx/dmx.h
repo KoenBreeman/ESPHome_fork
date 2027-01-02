@@ -49,11 +49,19 @@ static constexpr size_t DMX_STATIC_SENSOR_COUNT = 0;
 static constexpr size_t DMX_DYNAMIC_SENSOR_COUNT = 0;
 #endif
 
+#ifdef USE_DMX_LEGACY_CONTROLLER
+#include "dmx_legacy_controller.h"
+#ifdef USE_SWITCH
+#include "esphome/components/switch/switch.h"
+#endif
+#endif
+
 namespace esphome::dmx {
 
 enum class DMXMode : uint8_t {
   DMX_MODE_RX = 0,
   DMX_MODE_TX = 1,
+  DMX_MODE_CONTROLLER = 2,
 };
 
 #ifdef USE_SENSOR
@@ -114,6 +122,28 @@ struct RdmChannel {
 };
 #endif
 
+#ifdef USE_DMX_LEGACY_CONTROLLER
+class DMXComponent;
+#ifdef USE_NUMBER
+class DMXLegacyAddressNumber : public number::Number {
+ public:
+  void set_parent(DMXComponent *parent) { this->parent_ = parent; }
+ protected:
+  void control(float value) override;
+  DMXComponent *parent_{nullptr};
+};
+#endif
+#ifdef USE_SWITCH
+class DMXLegacyIdentifySwitch : public switch_::Switch {
+ public:
+  void set_parent(DMXComponent *parent) { this->parent_ = parent; }
+ protected:
+  void write_state(bool state) override;
+  DMXComponent *parent_{nullptr};
+};
+#endif
+#endif
+
 class DMXComponent : public Component
 #if defined(DMX_HAS_AUTO_TX) && defined(USE_OTA_STATE_LISTENER)
     ,
@@ -146,6 +176,36 @@ class DMXComponent : public Component
   void set_tx_interval(uint32_t ms) { this->tx_interval_ms_ = ms; }
 
   void set_rdm_enabled(bool enabled) { this->rdm_enabled_ = enabled; }
+#ifdef USE_DMX_LEGACY_CONTROLLER
+  void configure_legacy_controller(uint16_t manufacturer, uint32_t device, uint16_t sd,
+                                   uint32_t period, bool address, bool identify) {
+    this->legacy_.configure(manufacturer, device, sd, period, address, identify, legacy_publish_, this);
+  }
+  bool legacy_write(bool identify, uint16_t value) {
+    (void) value;
+    if (identify) {
+#ifdef USE_SWITCH
+      return this->legacy_switch_ != nullptr && this->legacy_.write(true, value);
+#else
+      return false;
+#endif
+    }
+#ifdef USE_NUMBER
+    return this->legacy_number_ != nullptr && this->legacy_.write(false, value);
+#else
+    return false;
+#endif
+  }
+#ifdef USE_SENSOR
+  void set_legacy_address_sensor(sensor::Sensor *sensor) { this->legacy_sensor_ = sensor; }
+#endif
+#ifdef USE_NUMBER
+  void set_legacy_address_number(DMXLegacyAddressNumber *number) { this->legacy_number_ = number; }
+#endif
+#ifdef USE_SWITCH
+  void set_legacy_identify_switch(DMXLegacyIdentifySwitch *sw) { this->legacy_switch_ = sw; }
+#endif
+#endif
 
   // Received and transmitted universes are deliberately kept separate.
   uint8_t get_rx_channel(uint16_t channel) const;
@@ -251,6 +311,19 @@ class DMXComponent : public Component
 #endif
   uint32_t last_tx_ms_{0};
 
+#ifdef USE_DMX_LEGACY_CONTROLLER
+  static void legacy_publish_(void *ctx, bool identify, uint16_t value);
+  DMXLegacyController legacy_;
+#ifdef USE_SENSOR
+  sensor::Sensor *legacy_sensor_{nullptr};
+#endif
+#ifdef USE_NUMBER
+  DMXLegacyAddressNumber *legacy_number_{nullptr};
+#endif
+#ifdef USE_SWITCH
+  DMXLegacyIdentifySwitch *legacy_switch_{nullptr};
+#endif
+#endif
   DMXMode mode_{DMXMode::DMX_MODE_RX};
   uint32_t tx_interval_ms_{25};
 
